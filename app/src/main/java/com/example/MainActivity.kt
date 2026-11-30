@@ -204,6 +204,16 @@ fun StretchCastApp(
     }
     var permissionDialogMessage by remember { mutableStateOf<String?>(null) }
     var pendingRecordAfterPermissions by remember { mutableStateOf(false) }
+    var showBatteryOptDialog by remember { mutableStateOf(false) }
+
+    LaunchedEffect(Unit) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            val pm = context.getSystemService(Context.POWER_SERVICE) as android.os.PowerManager
+            if (!pm.isIgnoringBatteryOptimizations(context.packageName)) {
+                showBatteryOptDialog = true
+            }
+        }
+    }
 
     LaunchedEffect(
         recorderState.status,
@@ -217,6 +227,46 @@ fun StretchCastApp(
             config.autoPipWhenRecording &&
             hasCameraPermission
         onAutoPipStateChanged(shouldAuto, config.orientation)
+    }
+
+    if (showBatteryOptDialog) {
+        AlertDialog(
+            onDismissRequest = { showBatteryOptDialog = false },
+            containerColor = StudioSurfaceElevated,
+            titleContentColor = StudioTextPrimary,
+            textContentColor = StudioTextSecondary,
+            title = { Text("Desligue a otimização de bateria desse app") },
+            text = { Text("Desligue a otimização de bateria desse app para evitar interrupções, travamentos ou encerramentos inesperados em gravações longas.") },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        showBatteryOptDialog = false
+                        runCatching {
+                            val intent = Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS).apply {
+                                data = Uri.parse("package:${context.packageName}")
+                            }
+                            context.startActivity(intent)
+                        }.onFailure {
+                            runCatching {
+                                context.startActivity(
+                                    Intent(
+                                        Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                                        Uri.fromParts("package", context.packageName, null)
+                                    )
+                                )
+                            }
+                        }
+                    }
+                ) {
+                    Text("Abrir Configurações")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showBatteryOptDialog = false }) {
+                    Text("Depois", color = StudioTextSecondary)
+                }
+            }
+        )
     }
 
     if (isInPipMode) {
