@@ -27,6 +27,8 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
@@ -36,6 +38,8 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.example.model.AudioSourceOption
 import com.example.model.BitratePreset
+import com.example.model.CameraFramingMode
+import com.example.model.CameraMirrorMode
 import com.example.model.HardwareCapabilities
 import com.example.model.PipCorner
 import com.example.model.RecordingConfig
@@ -60,6 +64,9 @@ fun SettingsScreen(
     status: RecordingStatus,
     capabilities: HardwareCapabilities,
     onSelectOrientation: (VideoOrientation) -> Unit,
+    onSelectFramingMode: (CameraFramingMode) -> Unit,
+    onSelectMirrorMode: (CameraMirrorMode) -> Unit,
+    onToggleAutoPip: (Boolean) -> Unit,
     onSelectResolution: (VideoResolutionPreset) -> Unit,
     onSelectFps: (Int) -> Unit,
     onSelectBitrate: (BitratePreset) -> Unit,
@@ -125,6 +132,69 @@ fun SettingsScreen(
                             colors = FilterChipDefaults.filterChipColors(
                                 selectedContainerColor = TelemetryCyanContainer,
                                 selectedLabelColor = TelemetryCyan
+                            )
+                        )
+                    }
+                }
+            }
+
+            SettingsSection(title = "CÂMERA: ENQUADRAMENTO E ESPELHAMENTO (AO VIVO)") {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        CameraFramingMode.entries.forEach { mode ->
+                            FilterChip(
+                                selected = config.framingMode == mode,
+                                onClick = { onSelectFramingMode(mode) },
+                                label = { Text(mode.label) },
+                                colors = FilterChipDefaults.filterChipColors(
+                                    selectedContainerColor = TelemetryCyanContainer,
+                                    selectedLabelColor = TelemetryCyan
+                                )
+                            )
+                        }
+                    }
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        CameraMirrorMode.entries.forEach { mirror ->
+                            FilterChip(
+                                selected = config.mirrorMode == mirror,
+                                onClick = { onSelectMirrorMode(mirror) },
+                                label = { Text("Espelhar: ${mirror.label}") },
+                                colors = FilterChipDefaults.filterChipColors(
+                                    selectedContainerColor = TelemetryCyanContainer,
+                                    selectedLabelColor = TelemetryCyan
+                                )
+                            )
+                        }
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
+                            Text(
+                                text = "Mini janela automática ao sair do app",
+                                style = MaterialTheme.typography.titleSmall,
+                                color = StudioTextPrimary
+                            )
+                            Text(
+                                text = "Mostra você na câmera em janela flutuante ao gravar e ir para outro app",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = StudioTextSecondary
+                            )
+                        }
+                        Switch(
+                            checked = config.autoPipWhenRecording,
+                            onCheckedChange = onToggleAutoPip,
+                            colors = SwitchDefaults.colors(
+                                checkedThumbColor = TelemetryCyan,
+                                checkedTrackColor = TelemetryCyanContainer
                             )
                         )
                     }

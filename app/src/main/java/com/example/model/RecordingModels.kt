@@ -18,6 +18,17 @@ enum class VideoOrientation(val label: String, val ratioText: String) {
     VERTICAL("Vertical", "9:16")
 }
 
+enum class CameraFramingMode(val label: String, val shortLabel: String) {
+    STRETCH_FILL("Esticar Total (Sem Bordas)", "Esticar"),
+    PROPORTIONAL_CROP("Proporcional (Sem Distorção)", "Proporcional")
+}
+
+enum class CameraMirrorMode(val label: String, val shortLabel: String) {
+    AUTO("Automático", "Auto"),
+    MIRRORED("Espelhada", "Espelhada"),
+    NORMAL("Normal", "Normal")
+}
+
 enum class AudioSourceOption(
     val label: String,
     val shortLabel: String,
@@ -73,6 +84,9 @@ data class RecordingConfig(
     val captureMode: CaptureMode = CaptureMode.SCREEN,
     val cameraLens: CameraLens = CameraLens.FRONT,
     val orientation: VideoOrientation = VideoOrientation.HORIZONTAL,
+    val framingMode: CameraFramingMode = CameraFramingMode.STRETCH_FILL,
+    val mirrorMode: CameraMirrorMode = CameraMirrorMode.AUTO,
+    val autoPipWhenRecording: Boolean = true,
     val audioSource: AudioSourceOption = AudioSourceOption.MICROPHONE,
     val resolution: VideoResolutionPreset = VideoResolutionPreset.P1080,
     val fps: Int = 30,
@@ -132,6 +146,11 @@ data class RecorderState(
     val sourceHeight: Int = 0,
     val cameraSourceWidth: Int = 0,
     val cameraSourceHeight: Int = 0,
+    val cameraZoomRatio: Float = 1f,
+    val cameraMinZoom: Float = 1f,
+    val cameraMaxZoom: Float = 1f,
+    val hasFlashUnit: Boolean = false,
+    val isTorchEnabled: Boolean = false,
     val activeConfig: RecordingConfig = RecordingConfig(),
     val isAppCapturedVisible: Boolean = true,
     val errorMessage: String? = null,

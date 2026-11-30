@@ -6,6 +6,7 @@ import android.os.Handler
 import android.os.Looper
 import android.view.Display
 import android.view.Surface
+import androidx.camera.core.Camera
 import androidx.camera.core.CameraSelector
 import androidx.camera.core.Preview
 import androidx.camera.core.resolutionselector.AspectRatioStrategy
@@ -44,6 +45,7 @@ class CameraXController(
     private val context: Context,
     private val glEngine: StretchGlEngine,
     private val onCameraResolutionChanged: (Int, Int) -> Unit,
+    private val onCameraFeaturesChanged: (minZoom: Float, maxZoom: Float, hasFlash: Boolean) -> Unit,
     private val onCameraError: (String) -> Unit
 ) {
     private val tag = "CameraXController"
@@ -53,7 +55,9 @@ class CameraXController(
 
     private var cameraProvider: ProcessCameraProvider? = null
     private var previewUseCase: Preview? = null
+    private var activeCamera: Camera? = null
     private var activeLens: CameraLens = CameraLens.FRONT
+    private var boundLens: CameraLens? = null
     private var isBound = false
 
     private val displayManager = context.getSystemService(Context.DISPLAY_SERVICE) as? DisplayManager
@@ -70,6 +74,10 @@ class CameraXController(
     fun startCamera(lens: CameraLens) {
         activeLens = lens
         mainHandler.post {
+            if (isBound && boundLens == lens && activeCamera != null) {
+                lifecycleOwner.moveToResumed()
+                return@post
+            }
             lifecycleOwner.moveToResumed()
             runCatching { displayManager?.registerDisplayListener(displayListener, mainHandler) }
             val providerFuture = ProcessCameraProvider.getInstance(context)
@@ -77,6 +85,9 @@ class CameraXController(
                 try {
                     val provider = providerFuture.get()
                     cameraProvider = provider
+                    if (isBound && boundLens == activeLens && activeCamera != null) {
+                        return@addListener
+                    }
                     bindInternal(provider, activeLens)
                 } catch (e: Exception) {
                     AppLogger.e(tag, "Falha ao obter ProcessCameraProvider", e)
@@ -96,9 +107,30 @@ class CameraXController(
         }
     }
 
+    fun setZoomRatio(ratio: Float) {
+        mainHandler.post {
+            val camera = activeCamera ?: return@post
+            val zState = camera.cameraInfo.zoomState.value
+            val minZ = zState?.minZoomRatio ?: 1f
+            val maxZ = zState?.maxZoomRatio ?: 1f
+            camera.cameraControl.setZoomRatio(ratio.coerceIn(minZ, maxZ))
+        }
+    }
+
+    fun setTorchEnabled(enabled: Boolean) {
+        mainHandler.post {
+            val camera = activeCamera ?: return@post
+            if (camera.cameraInfo.hasFlashUnit()) {
+                camera.cameraControl.enableTorch(enabled)
+            }
+        }
+    }
+
     private fun bindInternal(provider: ProcessCameraProvider, lens: CameraLens) {
         try {
             provider.unbindAll()
+            activeCamera = null
+            boundLens = null
             glEngine.resetCameraFrameFlag()
 
             val selector = if (lens == CameraLens.FRONT) {
@@ -140,12 +172,11 @@ class CameraXController(
 
                 cameraSt.setDefaultBufferSize(resolution.width, resolution.height)
                 request.setTransformationInfoListener(cameraExecutor) { info ->
-                    glEngine.setCameraTransform(info.rotationDegrees, info.isMirroring)
-                    if (info.rotationDegrees == 90 || info.rotationDegrees == 270) {
-                        onCameraResolutionChanged(resolution.height, resolution.width)
-                    } else {
-                        onCameraResolutionChanged(resolution.width, resolution.height)
-                    }
+                    val isRotated = info.rotationDegrees == 90 || info.rotationDegrees == 270
+                    val orientedW = if (isRotated) resolution.height else resolution.width
+                    val orientedH = if (isRotated) resolution.width else resolution.height
+                    glEngine.setCameraTransform(info.rotationDegrees, info.isMirroring, orientedW, orientedH)
+                    onCameraResolutionChanged(orientedW, orientedH)
                 }
 
                 request.provideSurface(cameraSurf, cameraExecutor) { result ->
@@ -156,11 +187,22 @@ class CameraXController(
             }
 
             previewUseCase = preview
-            provider.bindToLifecycle(lifecycleOwner, selector, preview)
+            val camera = provider.bindToLifecycle(lifecycleOwner, selector, preview)
+            activeCamera = camera
+            boundLens = lens
             isBound = true
-            AppLogger.i(tag, "Câmera ${lens.label} vinculada com sucesso.")
+
+            val zState = camera.cameraInfo.zoomState.value
+            val minZ = zState?.minZoomRatio ?: 1f
+            val maxZ = zState?.maxZoomRatio ?: 1f
+            val hasFlash = camera.cameraInfo.hasFlashUnit()
+            onCameraFeaturesChanged(minZ, maxZ, hasFlash)
+
+            AppLogger.i(tag, "Câmera ${lens.label} vinculada com sucesso (zoom ${minZ}x..${maxZ}x, flash=$hasFlash).")
         } catch (e: Exception) {
             isBound = false
+            activeCamera = null
+            boundLens = null
             AppLogger.e(tag, "Erro ao vincular câmera ${lens.label}", e)
             onCameraError("Não foi possível abrir a câmera ${lens.label.lowercase()}: ${e.localizedMessage ?: "hardware ocupado"}")
         }
@@ -171,6 +213,8 @@ class CameraXController(
             runCatching { displayManager?.unregisterDisplayListener(displayListener) }
             runCatching { cameraProvider?.unbindAll() }
             previewUseCase = null
+            activeCamera = null
+            boundLens = null
             isBound = false
             glEngine.resetCameraFrameFlag()
             lifecycleOwner.moveToStopped()

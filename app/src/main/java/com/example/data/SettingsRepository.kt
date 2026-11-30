@@ -3,13 +3,16 @@ package com.example.data
 import android.content.Context
 import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.Preferences
+import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import com.example.model.AudioSourceOption
 import com.example.model.BitratePreset
+import com.example.model.CameraFramingMode
 import com.example.model.CameraLens
+import com.example.model.CameraMirrorMode
 import com.example.model.CaptureMode
 import com.example.model.PipCorner
 import com.example.model.RecordingConfig
@@ -26,6 +29,9 @@ class SettingsRepository(private val context: Context) {
         val CAPTURE_MODE = stringPreferencesKey("capture_mode")
         val CAMERA_LENS = stringPreferencesKey("camera_lens")
         val ORIENTATION = stringPreferencesKey("video_orientation")
+        val FRAMING_MODE = stringPreferencesKey("camera_framing_mode")
+        val MIRROR_MODE = stringPreferencesKey("camera_mirror_mode")
+        val AUTO_PIP = booleanPreferencesKey("auto_pip_when_recording")
         val AUDIO_SOURCE = stringPreferencesKey("audio_source")
         val RESOLUTION = stringPreferencesKey("resolution")
         val FPS = intPreferencesKey("fps")
@@ -39,6 +45,9 @@ class SettingsRepository(private val context: Context) {
             captureMode = prefs[Keys.CAPTURE_MODE]?.let { enumOrDefault(it, CaptureMode.SCREEN) } ?: CaptureMode.SCREEN,
             cameraLens = prefs[Keys.CAMERA_LENS]?.let { enumOrDefault(it, CameraLens.FRONT) } ?: CameraLens.FRONT,
             orientation = prefs[Keys.ORIENTATION]?.let { enumOrDefault(it, VideoOrientation.HORIZONTAL) } ?: VideoOrientation.HORIZONTAL,
+            framingMode = prefs[Keys.FRAMING_MODE]?.let { enumOrDefault(it, CameraFramingMode.STRETCH_FILL) } ?: CameraFramingMode.STRETCH_FILL,
+            mirrorMode = prefs[Keys.MIRROR_MODE]?.let { enumOrDefault(it, CameraMirrorMode.AUTO) } ?: CameraMirrorMode.AUTO,
+            autoPipWhenRecording = prefs[Keys.AUTO_PIP] ?: true,
             audioSource = prefs[Keys.AUDIO_SOURCE]?.let { enumOrDefault(it, AudioSourceOption.MICROPHONE) } ?: AudioSourceOption.MICROPHONE,
             resolution = prefs[Keys.RESOLUTION]?.let { enumOrDefault(it, VideoResolutionPreset.P1080) } ?: VideoResolutionPreset.P1080,
             fps = prefs[Keys.FPS] ?: 30,
@@ -58,6 +67,18 @@ class SettingsRepository(private val context: Context) {
 
     suspend fun updateOrientation(orientation: VideoOrientation) {
         context.studioDataStore.edit { it[Keys.ORIENTATION] = orientation.name }
+    }
+
+    suspend fun updateFramingMode(framing: CameraFramingMode) {
+        context.studioDataStore.edit { it[Keys.FRAMING_MODE] = framing.name }
+    }
+
+    suspend fun updateMirrorMode(mirror: CameraMirrorMode) {
+        context.studioDataStore.edit { it[Keys.MIRROR_MODE] = mirror.name }
+    }
+
+    suspend fun updateAutoPip(enabled: Boolean) {
+        context.studioDataStore.edit { it[Keys.AUTO_PIP] = enabled }
     }
 
     suspend fun updateAudioSource(source: AudioSourceOption) {

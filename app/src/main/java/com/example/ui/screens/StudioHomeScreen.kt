@@ -29,10 +29,14 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.AspectRatio
 import androidx.compose.material.icons.filled.Cameraswitch
 import androidx.compose.material.icons.filled.CropLandscape
 import androidx.compose.material.icons.filled.CropPortrait
 import androidx.compose.material.icons.filled.FiberManualRecord
+import androidx.compose.material.icons.filled.FlashOff
+import androidx.compose.material.icons.filled.FlashOn
+import androidx.compose.material.icons.filled.Flip
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.MicOff
 import androidx.compose.material.icons.filled.Pause
@@ -45,13 +49,18 @@ import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.filled.Videocam
 import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material.icons.filled.VolumeUp
+import androidx.compose.material.icons.filled.ZoomIn
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Slider
+import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.minimumInteractiveComponentSize
@@ -70,9 +79,11 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.R
 import com.example.model.AudioSourceOption
+import com.example.model.CameraFramingMode
 import com.example.model.CameraLens
 import com.example.model.CaptureMode
 import com.example.model.HardwareCapabilities
+import com.example.model.PipCorner
 import com.example.model.RecorderState
 import com.example.model.RecordingConfig
 import com.example.model.RecordingStatus
@@ -109,6 +120,11 @@ fun StudioHomeScreen(
     onSelectOrientation: (VideoOrientation) -> Unit,
     onToggleCameraLens: () -> Unit,
     onCycleAudioSource: () -> Unit,
+    onSelectFramingMode: (CameraFramingMode) -> Unit,
+    onCycleMirrorMode: () -> Unit,
+    onCameraZoomChange: (Float) -> Unit,
+    onToggleTorch: () -> Unit,
+    onSelectPipCorner: (PipCorner) -> Unit,
     onEnterCameraPipWindow: () -> Unit,
     onStartRecording: () -> Unit,
     onPauseOrResume: () -> Unit,
@@ -272,6 +288,19 @@ fun StudioHomeScreen(
                         overflow = TextOverflow.Ellipsis
                     )
                 }
+            }
+
+            if (config.captureMode.usesCamera && hasCameraPermission) {
+                LiveCameraControlsDeck(
+                    config = config,
+                    recorderState = recorderState,
+                    enabled = !isStopping,
+                    onSelectFramingMode = onSelectFramingMode,
+                    onCycleMirrorMode = onCycleMirrorMode,
+                    onCameraZoomChange = onCameraZoomChange,
+                    onToggleTorch = onToggleTorch,
+                    onSelectPipCorner = onSelectPipCorner
+                )
             }
 
             if (config.captureMode.usesCamera && hasCameraPermission && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -718,6 +747,188 @@ private fun TransportControlsBar(
                     style = MaterialTheme.typography.labelLarge,
                     fontWeight = FontWeight.Bold
                 )
+            }
+        }
+    }
+}
+
+@Composable
+private fun LiveCameraControlsDeck(
+    config: RecordingConfig,
+    recorderState: RecorderState,
+    enabled: Boolean,
+    onSelectFramingMode: (CameraFramingMode) -> Unit,
+    onCycleMirrorMode: () -> Unit,
+    onCameraZoomChange: (Float) -> Unit,
+    onToggleTorch: () -> Unit,
+    onSelectPipCorner: (PipCorner) -> Unit
+) {
+    Surface(
+        shape = RoundedCornerShape(14.dp),
+        color = StudioSurface,
+        border = BorderStroke(1.dp, StudioBorder),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(12.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Text(
+                text = "AJUSTES DA CÂMERA (AO VIVO)",
+                style = MaterialTheme.typography.labelSmall,
+                color = StudioTextMuted
+            )
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                val nextFraming = if (config.framingMode == CameraFramingMode.STRETCH_FILL) {
+                    CameraFramingMode.PROPORTIONAL_CROP
+                } else {
+                    CameraFramingMode.STRETCH_FILL
+                }
+                FilledTonalButton(
+                    onClick = { onSelectFramingMode(nextFraming) },
+                    enabled = enabled,
+                    shape = RoundedCornerShape(10.dp),
+                    colors = ButtonDefaults.filledTonalButtonColors(
+                        containerColor = StudioSurfaceElevated,
+                        contentColor = StudioTextPrimary
+                    ),
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(48.dp)
+                        .testTag("camera_framing_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.AspectRatio,
+                        contentDescription = null,
+                        tint = TelemetryCyan,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text(
+                        text = config.framingMode.shortLabel,
+                        style = MaterialTheme.typography.labelLarge,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+
+                FilledTonalButton(
+                    onClick = onCycleMirrorMode,
+                    enabled = enabled,
+                    shape = RoundedCornerShape(10.dp),
+                    colors = ButtonDefaults.filledTonalButtonColors(
+                        containerColor = StudioSurfaceElevated,
+                        contentColor = StudioTextPrimary
+                    ),
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(48.dp)
+                        .testTag("camera_mirror_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Flip,
+                        contentDescription = null,
+                        tint = TelemetryCyan,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text(
+                        text = "Espelhar: ${config.mirrorMode.shortLabel}",
+                        style = MaterialTheme.typography.labelLarge,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+
+                if (recorderState.hasFlashUnit) {
+                    IconButton(
+                        onClick = onToggleTorch,
+                        enabled = enabled,
+                        modifier = Modifier
+                            .minimumInteractiveComponentSize()
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(
+                                if (recorderState.isTorchEnabled) TelemetryCyanContainer else StudioSurfaceElevated
+                            )
+                            .testTag("camera_torch_button")
+                    ) {
+                        Icon(
+                            imageVector = if (recorderState.isTorchEnabled) Icons.Default.FlashOn else Icons.Default.FlashOff,
+                            contentDescription = "Alternar lanterna",
+                            tint = if (recorderState.isTorchEnabled) TelemetryCyan else StudioTextSecondary
+                        )
+                    }
+                }
+            }
+
+            if (recorderState.cameraMaxZoom > recorderState.cameraMinZoom + 0.05f) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.ZoomIn,
+                        contentDescription = null,
+                        tint = TelemetryCyan,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Text(
+                        text = String.format(Locale.US, "%.1f×", recorderState.cameraZoomRatio),
+                        style = MaterialTheme.typography.labelLarge,
+                        color = StudioTextPrimary,
+                        modifier = Modifier.width(42.dp)
+                    )
+                    Slider(
+                        value = recorderState.cameraZoomRatio.coerceIn(
+                            recorderState.cameraMinZoom,
+                            recorderState.cameraMaxZoom
+                        ),
+                        onValueChange = onCameraZoomChange,
+                        enabled = enabled,
+                        valueRange = recorderState.cameraMinZoom..recorderState.cameraMaxZoom,
+                        colors = SliderDefaults.colors(
+                            thumbColor = TelemetryCyan,
+                            activeTrackColor = TelemetryCyan
+                        ),
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag("camera_zoom_slider")
+                    )
+                }
+            }
+
+            if (config.captureMode == CaptureMode.SCREEN_AND_CAMERA) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    PipCorner.entries.forEach { corner ->
+                        val shortName = when (corner) {
+                            PipCorner.TOP_LEFT -> "Sup.E"
+                            PipCorner.TOP_RIGHT -> "Sup.D"
+                            PipCorner.BOTTOM_LEFT -> "Inf.E"
+                            PipCorner.BOTTOM_RIGHT -> "Inf.D"
+                        }
+                        FilterChip(
+                            selected = config.pipCorner == corner,
+                            onClick = { onSelectPipCorner(corner) },
+                            enabled = enabled,
+                            label = { Text(shortName) },
+                            colors = FilterChipDefaults.filterChipColors(
+                                selectedContainerColor = TelemetryCyanContainer,
+                                selectedLabelColor = TelemetryCyan
+                            ),
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
+                }
             }
         }
     }

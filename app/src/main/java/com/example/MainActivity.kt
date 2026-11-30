@@ -77,6 +77,7 @@ import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
 import com.example.logging.AppLogger
 import com.example.model.CaptureMode
+import com.example.model.RecordingStatus
 import com.example.model.VideoOrientation
 import com.example.ui.components.StretchPreviewViewport
 import com.example.ui.screens.GalleryScreen
@@ -107,6 +108,8 @@ class MainActivity : ComponentActivity() {
 
     private val isInPipState = mutableStateOf(false)
     private val openSelfViewTrigger = mutableStateOf(0)
+    private var shouldAutoPipOnLeave: Boolean = false
+    private var currentOrientationForPip: VideoOrientation = VideoOrientation.HORIZONTAL
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -125,25 +128,40 @@ class MainActivity : ComponentActivity() {
                 StretchCastApp(
                     isInPipMode = isInPipState.value,
                     openSelfViewTrigger = openSelfViewTrigger.value,
+                    onAutoPipStateChanged = { shouldAuto, orientation ->
+                        shouldAutoPipOnLeave = shouldAuto
+                        currentOrientationForPip = orientation
+                    },
                     onRequestPipMode = { orientation ->
-                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                            val ratio = if (orientation == VideoOrientation.HORIZONTAL) {
-                                Rational(16, 9)
-                            } else {
-                                Rational(9, 16)
-                            }
-                            runCatching {
-                                enterPictureInPictureMode(
-                                    PictureInPictureParams.Builder()
-                                        .setAspectRatio(ratio)
-                                        .build()
-                                )
-                            }.onFailure {
-                                AppLogger.w("MainActivity", "PiP não suportado neste dispositivo: ${it.message}")
-                            }
-                        }
+                        enterPipWithOrientation(orientation)
                     }
                 )
+            }
+        }
+    }
+
+    override fun onUserLeaveHint() {
+        super.onUserLeaveHint()
+        if (shouldAutoPipOnLeave && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !isInPipState.value) {
+            enterPipWithOrientation(currentOrientationForPip)
+        }
+    }
+
+    private fun enterPipWithOrientation(orientation: VideoOrientation) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val ratio = if (orientation == VideoOrientation.HORIZONTAL) {
+                Rational(16, 9)
+            } else {
+                Rational(9, 16)
+            }
+            runCatching {
+                enterPictureInPictureMode(
+                    PictureInPictureParams.Builder()
+                        .setAspectRatio(ratio)
+                        .build()
+                )
+            }.onFailure {
+                AppLogger.w("MainActivity", "PiP não suportado neste dispositivo: ${it.message}")
             }
         }
     }
@@ -161,6 +179,7 @@ class MainActivity : ComponentActivity() {
 fun StretchCastApp(
     isInPipMode: Boolean,
     openSelfViewTrigger: Int,
+    onAutoPipStateChanged: (Boolean, VideoOrientation) -> Unit,
     onRequestPipMode: (VideoOrientation) -> Unit,
     viewModel: StudioViewModel = viewModel()
 ) {
@@ -185,6 +204,20 @@ fun StretchCastApp(
     }
     var permissionDialogMessage by remember { mutableStateOf<String?>(null) }
     var pendingRecordAfterPermissions by remember { mutableStateOf(false) }
+
+    LaunchedEffect(
+        recorderState.status,
+        config.captureMode,
+        config.autoPipWhenRecording,
+        config.orientation,
+        hasCameraPermission
+    ) {
+        val shouldAuto = recorderState.status == RecordingStatus.RECORDING &&
+            config.captureMode.usesCamera &&
+            config.autoPipWhenRecording &&
+            hasCameraPermission
+        onAutoPipStateChanged(shouldAuto, config.orientation)
+    }
 
     if (isInPipMode) {
         StretchPreviewViewport(
@@ -346,6 +379,11 @@ fun StretchCastApp(
                             onSelectOrientation = { viewModel.setOrientation(it) },
                             onToggleCameraLens = { viewModel.toggleCameraLens() },
                             onCycleAudioSource = { viewModel.cycleAudioSource() },
+                            onSelectFramingMode = { viewModel.setFramingMode(it) },
+                            onCycleMirrorMode = { viewModel.cycleMirrorMode() },
+                            onCameraZoomChange = { viewModel.setCameraZoom(it) },
+                            onToggleTorch = { viewModel.toggleTorch() },
+                            onSelectPipCorner = { viewModel.setPipCorner(it) },
                             onEnterCameraPipWindow = { onRequestPipMode(config.orientation) },
                             onStartRecording = { initiateRecordingFlow() },
                             onPauseOrResume = { viewModel.pauseOrResumeRecording() },
@@ -383,6 +421,9 @@ fun StretchCastApp(
                             status = recorderState.status,
                             capabilities = hardwareCapabilities,
                             onSelectOrientation = { viewModel.setOrientation(it) },
+                            onSelectFramingMode = { viewModel.setFramingMode(it) },
+                            onSelectMirrorMode = { viewModel.setMirrorMode(it) },
+                            onToggleAutoPip = { viewModel.setAutoPipWhenRecording(it) },
                             onSelectResolution = { viewModel.setResolution(it) },
                             onSelectFps = { viewModel.setFps(it) },
                             onSelectBitrate = { viewModel.setBitrate(it) },

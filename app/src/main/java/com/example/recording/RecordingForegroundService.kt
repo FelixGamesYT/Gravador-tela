@@ -61,6 +61,12 @@ class RecordingForegroundService : Service() {
                 serviceScope.launch { settingsRepository.updateCameraLens(nextLens) }
                 updateNotification(coordinator.state.value.status)
             }
+            ACTION_REFRESH_NOTIFICATION -> {
+                val st = coordinator.state.value.status
+                if (st == RecordingStatus.RECORDING || st == RecordingStatus.PAUSED) {
+                    updateNotification(st)
+                }
+            }
             ACTION_STOP -> {
                 coordinator.stopRecordingInternal {
                     mainHandler.post {
@@ -254,6 +260,7 @@ class RecordingForegroundService : Service() {
         const val ACTION_RESUME = "com.example.recording.ACTION_RESUME"
         const val ACTION_STOP = "com.example.recording.ACTION_STOP"
         const val ACTION_SWITCH_CAMERA = "com.example.recording.ACTION_SWITCH_CAMERA"
+        const val ACTION_REFRESH_NOTIFICATION = "com.example.recording.ACTION_REFRESH_NOTIFICATION"
 
         const val EXTRA_RESULT_CODE = "extra_result_code"
         const val EXTRA_RESULT_DATA = "extra_result_data"

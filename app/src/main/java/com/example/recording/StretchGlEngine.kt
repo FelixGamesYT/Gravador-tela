@@ -14,6 +14,8 @@ import android.os.Handler
 import android.os.HandlerThread
 import android.view.Surface
 import com.example.logging.AppLogger
+import com.example.model.CameraFramingMode
+import com.example.model.CameraMirrorMode
 import com.example.model.CaptureMode
 import com.example.model.PipCorner
 import java.nio.ByteBuffer
@@ -88,6 +90,14 @@ class StretchGlEngine {
     private var cameraRotationDegrees: Int = 0
     @Volatile
     private var cameraMirroring: Boolean = false
+    @Volatile
+    private var cameraSourceWidth: Int = 0
+    @Volatile
+    private var cameraSourceHeight: Int = 0
+    @Volatile
+    private var cameraFramingMode: CameraFramingMode = CameraFramingMode.STRETCH_FILL
+    @Volatile
+    private var cameraMirrorMode: CameraMirrorMode = CameraMirrorMode.AUTO
 
     @Volatile
     private var hasScreenFrame: Boolean = false
@@ -107,6 +117,8 @@ class StretchGlEngine {
     private val workPosMatrix = FloatArray(16)
     private val workTexMatrix = FloatArray(16)
     private val workUserMatrix = FloatArray(16)
+    private val workCropMatrix = FloatArray(16)
+    private val workCombinedMatrix = FloatArray(16)
 
     private val quadVertices: FloatBuffer = ByteBuffer.allocateDirect(4 * 4 * 4)
         .order(ByteOrder.nativeOrder())
@@ -172,9 +184,21 @@ class StretchGlEngine {
         isAppCapturedVisible = visible
     }
 
-    fun setCameraTransform(rotationDegrees: Int, isMirroring: Boolean) {
+    fun setCameraTransform(rotationDegrees: Int, isMirroring: Boolean, sourceWidth: Int, sourceHeight: Int) {
         cameraRotationDegrees = rotationDegrees
         cameraMirroring = isMirroring
+        cameraSourceWidth = sourceWidth
+        cameraSourceHeight = sourceHeight
+        glHandler?.post { renderPreviewOnly() }
+    }
+
+    fun setCameraFramingMode(mode: CameraFramingMode) {
+        cameraFramingMode = mode
+        glHandler?.post { renderPreviewOnly() }
+    }
+
+    fun setCameraMirrorMode(mode: CameraMirrorMode) {
+        cameraMirrorMode = mode
         glHandler?.post { renderPreviewOnly() }
     }
 
@@ -540,7 +564,7 @@ class StretchGlEngine {
             }
             CaptureMode.CAMERA -> {
                 if (hasCameraFrame) {
-                    buildCameraTexMatrix(workTexMatrix)
+                    buildCameraTexMatrix(workTexMatrix, viewportWidth, viewportHeight)
                     drawFullQuad(cameraTexId, workTexMatrix)
                 }
             }
@@ -548,7 +572,7 @@ class StretchGlEngine {
                 // Avoid VirtualDisplay -> TextureView infinite feedback loop in preview while app is visible
                 if (isForPreview) {
                     if (hasCameraFrame) {
-                        buildCameraTexMatrix(workTexMatrix)
+                        buildCameraTexMatrix(workTexMatrix, viewportWidth, viewportHeight)
                         drawFullQuad(cameraTexId, workTexMatrix)
                     }
                 } else {
@@ -556,7 +580,9 @@ class StretchGlEngine {
                         drawFullQuad(screenTexId, screenStMatrix)
                     }
                     if (hasCameraFrame) {
-                        buildCameraTexMatrix(workTexMatrix)
+                        val pipW = ((pipSizePercent / 100f) * viewportWidth).toInt().coerceAtLeast(16)
+                        val pipH = ((pipSizePercent / 100f) * viewportHeight).toInt().coerceAtLeast(16)
+                        buildCameraTexMatrix(workTexMatrix, pipW, pipH)
                         drawPipQuad(cameraTexId, workTexMatrix, viewportWidth, viewportHeight)
                     }
                 }
@@ -634,17 +660,43 @@ class StretchGlEngine {
         GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, 0)
     }
 
-    private fun buildCameraTexMatrix(outMatrix: FloatArray) {
+    private fun buildCameraTexMatrix(outMatrix: FloatArray, targetWidth: Int, targetHeight: Int) {
+        val effectiveMirror = when (cameraMirrorMode) {
+            CameraMirrorMode.AUTO -> cameraMirroring
+            CameraMirrorMode.MIRRORED -> true
+            CameraMirrorMode.NORMAL -> false
+        }
+
+        Matrix.setIdentityM(workCropMatrix, 0)
+        if (cameraFramingMode == CameraFramingMode.PROPORTIONAL_CROP &&
+            cameraSourceWidth > 0 && cameraSourceHeight > 0 &&
+            targetWidth > 0 && targetHeight > 0
+        ) {
+            val camAspect = cameraSourceWidth.toFloat() / cameraSourceHeight.toFloat()
+            val vpAspect = targetWidth.toFloat() / targetHeight.toFloat()
+            if (vpAspect > camAspect * 1.01f) {
+                val scaleV = (camAspect / vpAspect).coerceIn(0.1f, 1f)
+                Matrix.translateM(workCropMatrix, 0, 0f, 0.5f * (1f - scaleV), 0f)
+                Matrix.scaleM(workCropMatrix, 0, 1f, scaleV, 1f)
+            } else if (camAspect > vpAspect * 1.01f) {
+                val scaleU = (vpAspect / camAspect).coerceIn(0.1f, 1f)
+                Matrix.translateM(workCropMatrix, 0, 0.5f * (1f - scaleU), 0f, 0f)
+                Matrix.scaleM(workCropMatrix, 0, scaleU, 1f, 1f)
+            }
+        }
+
         Matrix.setIdentityM(workUserMatrix, 0)
         Matrix.translateM(workUserMatrix, 0, 0.5f, 0.5f, 0f)
         if (cameraRotationDegrees != 0) {
             Matrix.rotateM(workUserMatrix, 0, cameraRotationDegrees.toFloat(), 0f, 0f, 1f)
         }
-        if (cameraMirroring) {
+        if (effectiveMirror) {
             Matrix.scaleM(workUserMatrix, 0, -1f, 1f, 1f)
         }
         Matrix.translateM(workUserMatrix, 0, -0.5f, -0.5f, 0f)
-        Matrix.multiplyMM(outMatrix, 0, cameraStMatrix, 0, workUserMatrix, 0)
+
+        Matrix.multiplyMM(workCombinedMatrix, 0, workUserMatrix, 0, workCropMatrix, 0)
+        Matrix.multiplyMM(outMatrix, 0, cameraStMatrix, 0, workCombinedMatrix, 0)
     }
 
     private fun makeDummyCurrent() {

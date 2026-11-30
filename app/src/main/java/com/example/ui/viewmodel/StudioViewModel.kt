@@ -10,7 +10,9 @@ import com.example.logging.AppLogger
 import com.example.logging.LogEntry
 import com.example.model.AudioSourceOption
 import com.example.model.BitratePreset
+import com.example.model.CameraFramingMode
 import com.example.model.CameraLens
+import com.example.model.CameraMirrorMode
 import com.example.model.CaptureMode
 import com.example.model.HardwareCapabilities
 import com.example.model.PipCorner
@@ -86,6 +88,32 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     fun setOrientation(orientation: VideoOrientation) {
         if (recorderState.value.status != RecordingStatus.IDLE) return
         viewModelScope.launch { settingsRepo.updateOrientation(orientation) }
+    }
+
+    fun setFramingMode(framing: CameraFramingMode) {
+        viewModelScope.launch { settingsRepo.updateFramingMode(framing) }
+    }
+
+    fun setMirrorMode(mirror: CameraMirrorMode) {
+        viewModelScope.launch { settingsRepo.updateMirrorMode(mirror) }
+    }
+
+    fun cycleMirrorMode() {
+        val entries = CameraMirrorMode.entries
+        val next = entries[(entries.indexOf(_config.value.mirrorMode) + 1) % entries.size]
+        setMirrorMode(next)
+    }
+
+    fun setAutoPipWhenRecording(enabled: Boolean) {
+        viewModelScope.launch { settingsRepo.updateAutoPip(enabled) }
+    }
+
+    fun setCameraZoom(ratio: Float) {
+        coordinator.setCameraZoom(ratio)
+    }
+
+    fun toggleTorch() {
+        coordinator.toggleTorch()
     }
 
     fun setAudioSource(source: AudioSourceOption) {

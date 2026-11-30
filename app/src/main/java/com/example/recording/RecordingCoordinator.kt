@@ -72,6 +72,17 @@ class RecordingCoordinator private constructor(private val appContext: Context) 
         onCameraResolutionChanged = { w, h ->
             _state.update { it.copy(cameraSourceWidth = w, cameraSourceHeight = h) }
         },
+        onCameraFeaturesChanged = { minZoom, maxZoom, hasFlash ->
+            _state.update {
+                it.copy(
+                    cameraMinZoom = minZoom,
+                    cameraMaxZoom = maxZoom,
+                    cameraZoomRatio = 1f.coerceIn(minZoom, maxZoom),
+                    hasFlashUnit = hasFlash,
+                    isTorchEnabled = false
+                )
+            }
+        },
         onCameraError = { msg ->
             AppLogger.e(tag, "Erro de câmera: $msg")
             _state.update { it.copy(errorMessage = msg) }
@@ -146,6 +157,8 @@ class RecordingCoordinator private constructor(private val appContext: Context) 
 
         glEngine.setMode(resolvedConfig.captureMode)
         glEngine.setPipConfig(resolvedConfig.pipCorner, resolvedConfig.pipSizePercent)
+        glEngine.setCameraFramingMode(resolvedConfig.framingMode)
+        glEngine.setCameraMirrorMode(resolvedConfig.mirrorMode)
 
         val (screenW, screenH) = getCurrentScreenMetrics()
         _state.update {
@@ -168,6 +181,30 @@ class RecordingCoordinator private constructor(private val appContext: Context) 
             }
         } else if (resolvedConfig.captureMode.usesCamera && previousLens != resolvedConfig.cameraLens && hasCameraPermission()) {
             cameraController.switchLens(resolvedConfig.cameraLens)
+            refreshServiceNotification()
+        }
+    }
+
+    fun setCameraZoom(ratio: Float) {
+        val st = _state.value
+        val clamped = ratio.coerceIn(st.cameraMinZoom, st.cameraMaxZoom)
+        cameraController.setZoomRatio(clamped)
+        _state.update { it.copy(cameraZoomRatio = clamped) }
+    }
+
+    fun toggleTorch() {
+        val st = _state.value
+        if (!st.hasFlashUnit) return
+        val next = !st.isTorchEnabled
+        cameraController.setTorchEnabled(next)
+        _state.update { it.copy(isTorchEnabled = next) }
+    }
+
+    private fun refreshServiceNotification() {
+        runCatching {
+            appContext.startService(Intent(appContext, RecordingForegroundService::class.java).apply {
+                action = RecordingForegroundService.ACTION_REFRESH_NOTIFICATION
+            })
         }
     }
 
