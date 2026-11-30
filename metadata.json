@@ -1,0 +1,6 @@
+{
+  "name": "StretchCast",
+  "description": "Aplicativo Android nativo para gravação de tela e câmera com deformação real em OpenGL ES para proporção 16:9.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

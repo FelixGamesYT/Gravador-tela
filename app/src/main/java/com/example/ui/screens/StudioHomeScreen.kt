@@ -1,0 +1,650 @@
+package com.example.ui.screens
+
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Cameraswitch
+import androidx.compose.material.icons.filled.FiberManualRecord
+import androidx.compose.material.icons.filled.Mic
+import androidx.compose.material.icons.filled.MicOff
+import androidx.compose.material.icons.filled.Pause
+import androidx.compose.material.icons.filled.PhotoLibrary
+import androidx.compose.material.icons.filled.PictureInPictureAlt
+import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.ScreenShare
+import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material.icons.filled.Stop
+import androidx.compose.material.icons.filled.Videocam
+import androidx.compose.material.icons.filled.VolumeUp
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.minimumInteractiveComponentSize
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import com.example.R
+import com.example.model.AudioSourceOption
+import com.example.model.CameraLens
+import com.example.model.CaptureMode
+import com.example.model.HardwareCapabilities
+import com.example.model.RecorderState
+import com.example.model.RecordingConfig
+import com.example.model.RecordingStatus
+import com.example.recording.RecordingCoordinator
+import com.example.ui.components.StretchPreviewViewport
+import com.example.ui.theme.BroadcastCrimson
+import com.example.ui.theme.BroadcastCrimsonContainer
+import com.example.ui.theme.BroadcastCrimsonDark
+import com.example.ui.theme.StudioAmber
+import com.example.ui.theme.StudioAmberContainer
+import com.example.ui.theme.StudioBorder
+import com.example.ui.theme.StudioEmerald
+import com.example.ui.theme.StudioEmeraldContainer
+import com.example.ui.theme.StudioSurface
+import com.example.ui.theme.StudioSurfaceElevated
+import com.example.ui.theme.StudioSurfaceHighlight
+import com.example.ui.theme.StudioTextMuted
+import com.example.ui.theme.StudioTextPrimary
+import com.example.ui.theme.StudioTextSecondary
+import com.example.ui.theme.TelemetryCyan
+import com.example.ui.theme.TelemetryCyanContainer
+import java.util.Locale
+
+@Composable
+fun StudioHomeScreen(
+    coordinator: RecordingCoordinator,
+    config: RecordingConfig,
+    recorderState: RecorderState,
+    capabilities: HardwareCapabilities,
+    hasCameraPermission: Boolean,
+    recordingsCount: Int,
+    onSelectMode: (CaptureMode) -> Unit,
+    onToggleCameraLens: () -> Unit,
+    onCycleAudioSource: () -> Unit,
+    onStartRecording: () -> Unit,
+    onPauseOrResume: () -> Unit,
+    onStopRecording: () -> Unit,
+    onRequestCameraPermission: () -> Unit,
+    onNavigateGallery: () -> Unit,
+    onNavigateSettings: () -> Unit,
+    onDismissMessage: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val isIdle = recorderState.status == RecordingStatus.IDLE
+    val isRecording = recorderState.status == RecordingStatus.RECORDING
+    val isPaused = recorderState.status == RecordingStatus.PAUSED
+    val isStopping = recorderState.status == RecordingStatus.STOPPING
+
+    val scrollState = rememberScrollState()
+
+    Column(
+        modifier = modifier
+            .fillMaxSize()
+            .verticalScroll(scrollState)
+            .padding(horizontal = 16.dp, vertical = 12.dp),
+        horizontalAlignment = Alignment.CenterHorizontally
+    ) {
+        Column(
+            modifier = Modifier.widthIn(max = 680.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp)
+        ) {
+            // 1. Studio Header Bar
+            StudioTopHeader(
+                status = recorderState.status,
+                recordingsCount = recordingsCount,
+                onNavigateGallery = onNavigateGallery,
+                onNavigateSettings = onNavigateSettings
+            )
+
+            // 2. Live 16:9 Stretched Preview Stage
+            StretchPreviewViewport(
+                coordinator = coordinator,
+                config = config,
+                recorderState = recorderState,
+                hasCameraPermission = hasCameraPermission,
+                onRequestCameraPermission = onRequestCameraPermission
+            )
+
+            // 3. Error / Status Banner
+            AnimatedVisibility(
+                visible = recorderState.errorMessage != null || recorderState.statusNote != null
+            ) {
+                val isError = recorderState.errorMessage != null
+                val msg = recorderState.errorMessage ?: recorderState.statusNote.orEmpty()
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = if (isError) BroadcastCrimsonContainer else TelemetryCyanContainer,
+                    border = androidx.compose.foundation.BorderStroke(
+                        1.dp,
+                        if (isError) BroadcastCrimson.copy(alpha = 0.5f) else TelemetryCyan.copy(alpha = 0.4f)
+                    ),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable { onDismissMessage() }
+                ) {
+                    Text(
+                        text = msg,
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = StudioTextPrimary,
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp)
+                    )
+                }
+            }
+
+            // 4. Chronometer & Audio VU Telemetry Deck
+            ChronometerDeck(
+                status = recorderState.status,
+                elapsedMs = recorderState.elapsedMs,
+                audioLevel = recorderState.audioLevel,
+                audioOption = config.audioSource
+            )
+
+            // 5. Capture Mode Deck (Tela | Câmera | Tela + Câmera)
+            CaptureModeSelector(
+                selectedMode = config.captureMode,
+                enabled = isIdle,
+                hasAnyCamera = capabilities.hasFrontCamera || capabilities.hasBackCamera,
+                onSelectMode = onSelectMode
+            )
+
+            // 6. Camera Lens Switch + Audio Source Quick Controls
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                val cameraEnabled = config.captureMode.usesCamera &&
+                    (capabilities.hasFrontCamera || capabilities.hasBackCamera)
+
+                FilledTonalButton(
+                    onClick = onToggleCameraLens,
+                    enabled = cameraEnabled && !isStopping,
+                    shape = RoundedCornerShape(12.dp),
+                    colors = ButtonDefaults.filledTonalButtonColors(
+                        containerColor = StudioSurfaceElevated,
+                        contentColor = StudioTextPrimary,
+                        disabledContainerColor = StudioSurface,
+                        disabledContentColor = StudioTextMuted
+                    ),
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(52.dp)
+                        .testTag("switch_camera_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Cameraswitch,
+                        contentDescription = stringResource(R.string.cd_switch_camera),
+                        tint = if (cameraEnabled) TelemetryCyan else StudioTextMuted,
+                        modifier = Modifier.size(20.dp)
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text(
+                        text = if (config.cameraLens == CameraLens.FRONT) "Câmera: Frontal" else "Câmera: Traseira",
+                        style = MaterialTheme.typography.labelLarge,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+
+                FilledTonalButton(
+                    onClick = onCycleAudioSource,
+                    enabled = isIdle,
+                    shape = RoundedCornerShape(12.dp),
+                    colors = ButtonDefaults.filledTonalButtonColors(
+                        containerColor = StudioSurfaceElevated,
+                        contentColor = StudioTextPrimary,
+                        disabledContainerColor = StudioSurface,
+                        disabledContentColor = StudioTextMuted
+                    ),
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(52.dp)
+                        .testTag("audio_cycle_button")
+                ) {
+                    Icon(
+                        imageVector = when (config.audioSource) {
+                            AudioSourceOption.NONE -> Icons.Default.MicOff
+                            AudioSourceOption.INTERNAL -> Icons.Default.VolumeUp
+                            else -> Icons.Default.Mic
+                        },
+                        contentDescription = null,
+                        tint = if (config.audioSource == AudioSourceOption.NONE) StudioTextMuted else StudioEmerald,
+                        modifier = Modifier.size(20.dp)
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text(
+                        text = "Áudio: ${config.audioSource.shortLabel}",
+                        style = MaterialTheme.typography.labelLarge,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
+
+            // 7. Primary Broadcast Transport Bar (Record / Pause / Resume / Stop)
+            TransportControlsBar(
+                isIdle = isIdle,
+                isRecording = isRecording,
+                isPaused = isPaused,
+                isStopping = isStopping,
+                onStartRecording = onStartRecording,
+                onPauseOrResume = onPauseOrResume,
+                onStopRecording = onStopRecording
+            )
+        }
+    }
+}
+
+@Composable
+private fun StudioTopHeader(
+    status: RecordingStatus,
+    recordingsCount: Int,
+    onNavigateGallery: () -> Unit,
+    onNavigateSettings: () -> Unit
+) {
+    val infiniteTransition = rememberInfiniteTransition(label = "recDot")
+    val dotAlpha by infiniteTransition.animateFloat(
+        initialValue = 0.35f,
+        targetValue = 1f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(700, easing = LinearEasing),
+            repeatMode = RepeatMode.Reverse
+        ),
+        label = "dotAlpha"
+    )
+
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Text(
+                text = "StretchCast",
+                style = MaterialTheme.typography.headlineSmall,
+                color = StudioTextPrimary
+            )
+
+            // Recording indicator badge
+            val (bg, fg, label) = when (status) {
+                RecordingStatus.IDLE -> Triple(StudioEmeraldContainer, StudioEmerald, "PRONTO")
+                RecordingStatus.RECORDING -> Triple(BroadcastCrimsonContainer, BroadcastCrimson, "REC")
+                RecordingStatus.PAUSED -> Triple(StudioAmberContainer, StudioAmber, "PAUSADO")
+                RecordingStatus.STOPPING -> Triple(StudioSurfaceHighlight, StudioTextSecondary, "SALVANDO")
+            }
+            Row(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(50))
+                    .background(bg)
+                    .padding(horizontal = 10.dp, vertical = 4.dp)
+                    .testTag("recording_status_indicator"),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(8.dp)
+                        .clip(CircleShape)
+                        .background(if (status == RecordingStatus.RECORDING) fg.copy(alpha = dotAlpha) else fg)
+                )
+                Text(
+                    text = label,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = fg,
+                    fontWeight = FontWeight.Bold
+                )
+            }
+        }
+
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(4.dp)
+        ) {
+            IconButton(
+                onClick = onNavigateGallery,
+                modifier = Modifier
+                    .minimumInteractiveComponentSize()
+                    .testTag("header_gallery_button")
+            ) {
+                Icon(
+                    imageVector = Icons.Default.PhotoLibrary,
+                    contentDescription = stringResource(R.string.cd_gallery),
+                    tint = if (recordingsCount > 0) TelemetryCyan else StudioTextSecondary
+                )
+            }
+            IconButton(
+                onClick = onNavigateSettings,
+                modifier = Modifier
+                    .minimumInteractiveComponentSize()
+                    .testTag("header_settings_button")
+            ) {
+                Icon(
+                    imageVector = Icons.Default.Settings,
+                    contentDescription = stringResource(R.string.cd_settings),
+                    tint = StudioTextSecondary
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun ChronometerDeck(
+    status: RecordingStatus,
+    elapsedMs: Long,
+    audioLevel: Float,
+    audioOption: AudioSourceOption
+) {
+    Surface(
+        shape = RoundedCornerShape(14.dp),
+        color = StudioSurface,
+        border = androidx.compose.foundation.BorderStroke(1.dp, StudioBorder),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp, vertical = 12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Column {
+                Text(
+                    text = "CRONÔMETRO",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = StudioTextMuted
+                )
+                Spacer(modifier = Modifier.height(2.dp))
+                Text(
+                    text = formatChronometer(elapsedMs),
+                    style = MaterialTheme.typography.displaySmall,
+                    color = when (status) {
+                        RecordingStatus.RECORDING -> BroadcastCrimson
+                        RecordingStatus.PAUSED -> StudioAmber
+                        else -> StudioTextPrimary
+                    },
+                    modifier = Modifier.testTag("chronometer_text")
+                )
+            }
+
+            Column(
+                horizontalAlignment = Alignment.End,
+                modifier = Modifier.width(120.dp)
+            ) {
+                Text(
+                    text = if (audioOption == AudioSourceOption.NONE) "ÁUDIO MUDO" else "NÍVEL ÁUDIO",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = StudioTextMuted
+                )
+                Spacer(modifier = Modifier.height(8.dp))
+                LinearProgressIndicator(
+                    progress = { if (audioOption == AudioSourceOption.NONE) 0f else audioLevel.coerceIn(0f, 1f) },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(8.dp)
+                        .clip(RoundedCornerShape(4.dp)),
+                    color = if (audioLevel > 0.85f) BroadcastCrimson else StudioEmerald,
+                    trackColor = StudioSurfaceHighlight
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun CaptureModeSelector(
+    selectedMode: CaptureMode,
+    enabled: Boolean,
+    hasAnyCamera: Boolean,
+    onSelectMode: (CaptureMode) -> Unit
+) {
+    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        Text(
+            text = "MODO DE CAPTURA",
+            style = MaterialTheme.typography.labelSmall,
+            color = StudioTextMuted
+        )
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(14.dp))
+                .background(StudioSurface)
+                .border(1.dp, StudioBorder, RoundedCornerShape(14.dp))
+                .padding(4.dp),
+            horizontalArrangement = Arrangement.spacedBy(4.dp)
+        ) {
+            ModeTabButton(
+                label = "Tela",
+                icon = Icons.Default.ScreenShare,
+                selected = selectedMode == CaptureMode.SCREEN,
+                enabled = enabled,
+                testTag = "mode_screen_button",
+                onClick = { onSelectMode(CaptureMode.SCREEN) },
+                modifier = Modifier.weight(1f)
+            )
+            ModeTabButton(
+                label = "Câmera",
+                icon = Icons.Default.Videocam,
+                selected = selectedMode == CaptureMode.CAMERA,
+                enabled = enabled && hasAnyCamera,
+                testTag = "mode_camera_button",
+                onClick = { onSelectMode(CaptureMode.CAMERA) },
+                modifier = Modifier.weight(1f)
+            )
+            ModeTabButton(
+                label = "Tela+Câm",
+                icon = Icons.Default.PictureInPictureAlt,
+                selected = selectedMode == CaptureMode.SCREEN_AND_CAMERA,
+                enabled = enabled && hasAnyCamera,
+                testTag = "mode_screen_camera_button",
+                onClick = { onSelectMode(CaptureMode.SCREEN_AND_CAMERA) },
+                modifier = Modifier.weight(1f)
+            )
+        }
+    }
+}
+
+@Composable
+private fun ModeTabButton(
+    label: String,
+    icon: ImageVector,
+    selected: Boolean,
+    enabled: Boolean,
+    testTag: String,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val bg = if (selected) StudioSurfaceHighlight else Color.Transparent
+    val contentColor = when {
+        !enabled -> StudioTextMuted
+        selected -> TelemetryCyan
+        else -> StudioTextSecondary
+    }
+
+    Row(
+        modifier = modifier
+            .height(48.dp)
+            .clip(RoundedCornerShape(10.dp))
+            .background(bg)
+            .then(
+                if (selected) Modifier.border(1.dp, TelemetryCyan.copy(alpha = 0.45f), RoundedCornerShape(10.dp))
+                else Modifier
+            )
+            .clickable(enabled = enabled, onClick = onClick)
+            .padding(horizontal = 8.dp)
+            .testTag(testTag),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.Center
+    ) {
+        Icon(
+            imageVector = icon,
+            contentDescription = null,
+            tint = contentColor,
+            modifier = Modifier.size(18.dp)
+        )
+        Spacer(modifier = Modifier.width(6.dp))
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelLarge,
+            color = if (selected) StudioTextPrimary else contentColor,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
+        )
+    }
+}
+
+@Composable
+private fun TransportControlsBar(
+    isIdle: Boolean,
+    isRecording: Boolean,
+    isPaused: Boolean,
+    isStopping: Boolean,
+    onStartRecording: () -> Unit,
+    onPauseOrResume: () -> Unit,
+    onStopRecording: () -> Unit
+) {
+    if (isIdle) {
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(60.dp)
+                .clip(RoundedCornerShape(16.dp))
+                .background(
+                    Brush.horizontalGradient(
+                        colors = listOf(BroadcastCrimson, BroadcastCrimsonDark)
+                    )
+                )
+                .clickable(onClick = onStartRecording)
+                .testTag("record_button"),
+            contentAlignment = Alignment.Center
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Default.FiberManualRecord,
+                    contentDescription = stringResource(R.string.cd_record_button),
+                    tint = Color.White,
+                    modifier = Modifier.size(22.dp)
+                )
+                Text(
+                    text = "INICIAR GRAVAÇÃO 16:9",
+                    style = MaterialTheme.typography.labelLarge,
+                    color = Color.White,
+                    fontWeight = FontWeight.Bold
+                )
+            }
+        }
+    } else {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Button(
+                onClick = onPauseOrResume,
+                enabled = !isStopping && (isRecording || isPaused),
+                shape = RoundedCornerShape(16.dp),
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = if (isPaused) StudioEmerald else StudioSurfaceHighlight,
+                    contentColor = if (isPaused) Color.Black else StudioTextPrimary
+                ),
+                modifier = Modifier
+                    .weight(1f)
+                    .height(60.dp)
+                    .testTag("pause_resume_button")
+            ) {
+                Icon(
+                    imageVector = if (isPaused) Icons.Default.PlayArrow else Icons.Default.Pause,
+                    contentDescription = stringResource(
+                        if (isPaused) R.string.cd_resume_button else R.string.cd_pause_button
+                    ),
+                    modifier = Modifier.size(22.dp)
+                )
+                Spacer(modifier = Modifier.width(8.dp))
+                Text(
+                    text = if (isPaused) "CONTINUAR" else "PAUSAR",
+                    style = MaterialTheme.typography.labelLarge,
+                    fontWeight = FontWeight.Bold
+                )
+            }
+
+            Button(
+                onClick = onStopRecording,
+                enabled = !isStopping,
+                shape = RoundedCornerShape(16.dp),
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = BroadcastCrimson,
+                    contentColor = Color.White
+                ),
+                modifier = Modifier
+                    .weight(1f)
+                    .height(60.dp)
+                    .testTag("stop_button")
+            ) {
+                Icon(
+                    imageVector = Icons.Default.Stop,
+                    contentDescription = stringResource(R.string.cd_stop_button),
+                    modifier = Modifier.size(22.dp)
+                )
+                Spacer(modifier = Modifier.width(8.dp))
+                Text(
+                    text = if (isStopping) "SALVANDO..." else "PARAR",
+                    style = MaterialTheme.typography.labelLarge,
+                    fontWeight = FontWeight.Bold
+                )
+            }
+        }
+    }
+}
+
+fun formatChronometer(elapsedMs: Long): String {
+    val totalSeconds = (elapsedMs / 1000L).coerceAtLeast(0L)
+    val hours = totalSeconds / 3600L
+    val minutes = (totalSeconds % 3600L) / 60L
+    val seconds = totalSeconds % 60L
+    return String.format(Locale.US, "%02d:%02d:%02d", hours, minutes, seconds)
+}

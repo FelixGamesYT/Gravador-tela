@@ -1,0 +1,190 @@
+package com.example.ui.viewmodel
+
+import android.app.Application
+import android.content.Intent
+import android.graphics.Bitmap
+import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.viewModelScope
+import com.example.data.SettingsRepository
+import com.example.model.AudioSourceOption
+import com.example.model.BitratePreset
+import com.example.model.CameraLens
+import com.example.model.CaptureMode
+import com.example.model.HardwareCapabilities
+import com.example.model.PipCorner
+import com.example.model.RecordedVideoItem
+import com.example.model.RecorderState
+import com.example.model.RecordingConfig
+import com.example.model.RecordingStatus
+import com.example.model.VideoResolutionPreset
+import com.example.recording.RecordingCoordinator
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+
+class StudioViewModel(application: Application) : AndroidViewModel(application) {
+
+    val coordinator = RecordingCoordinator.getInstance(application)
+    private val settingsRepo = SettingsRepository(application)
+
+    val hardwareCapabilities: HardwareCapabilities = coordinator.hardwareCapabilities
+    val recorderState: StateFlow<RecorderState> = coordinator.state
+
+    private val _config = MutableStateFlow(RecordingConfig())
+    val config: StateFlow<RecordingConfig> = _config.asStateFlow()
+
+    private val _recordings = MutableStateFlow<List<RecordedVideoItem>>(emptyList())
+    val recordings: StateFlow<List<RecordedVideoItem>> = _recordings.asStateFlow()
+
+    private val _thumbnails = MutableStateFlow<Map<Long, Bitmap?>>(emptyMap())
+    val thumbnails: StateFlow<Map<Long, Bitmap?>> = _thumbnails.asStateFlow()
+
+    private val _isGalleryLoading = MutableStateFlow(false)
+    val isGalleryLoading: StateFlow<Boolean> = _isGalleryLoading.asStateFlow()
+
+    init {
+        viewModelScope.launch {
+            settingsRepo.configFlow.collectLatest { saved ->
+                _config.value = saved
+                coordinator.applyConfig(saved)
+            }
+        }
+        viewModelScope.launch {
+            var previousStatus = RecordingStatus.IDLE
+            coordinator.state.collectLatest { state ->
+                if (previousStatus != RecordingStatus.IDLE && state.status == RecordingStatus.IDLE) {
+                    refreshGallery()
+                }
+                previousStatus = state.status
+            }
+        }
+        refreshGallery()
+    }
+
+    fun setCaptureMode(mode: CaptureMode) {
+        if (recorderState.value.status != RecordingStatus.IDLE) return
+        viewModelScope.launch { settingsRepo.updateCaptureMode(mode) }
+    }
+
+    fun toggleCameraLens() {
+        val next = if (_config.value.cameraLens == CameraLens.FRONT) {
+            CameraLens.BACK
+        } else {
+            CameraLens.FRONT
+        }
+        viewModelScope.launch { settingsRepo.updateCameraLens(next) }
+    }
+
+    fun setCameraLens(lens: CameraLens) {
+        viewModelScope.launch { settingsRepo.updateCameraLens(lens) }
+    }
+
+    fun setAudioSource(source: AudioSourceOption) {
+        if (recorderState.value.status != RecordingStatus.IDLE) return
+        viewModelScope.launch { settingsRepo.updateAudioSource(source) }
+    }
+
+    fun cycleAudioSource() {
+        if (recorderState.value.status != RecordingStatus.IDLE) return
+        val options = AudioSourceOption.entries.filter { option ->
+            !option.usesInternal || (hardwareCapabilities.supportsInternalAudio && _config.value.captureMode.usesScreen)
+        }
+        val currentIdx = options.indexOf(_config.value.audioSource)
+        val next = options[(currentIdx + 1) % options.size]
+        setAudioSource(next)
+    }
+
+    fun setResolution(preset: VideoResolutionPreset) {
+        if (recorderState.value.status != RecordingStatus.IDLE) return
+        if (!hardwareCapabilities.isResolutionSupported(preset)) return
+        viewModelScope.launch {
+            settingsRepo.updateResolution(preset)
+            val supportedFps = hardwareCapabilities.supportedFpsFor(preset)
+            if (_config.value.fps !in supportedFps) {
+                settingsRepo.updateFps(supportedFps.lastOrNull() ?: 30)
+            }
+        }
+    }
+
+    fun setFps(fps: Int) {
+        if (recorderState.value.status != RecordingStatus.IDLE) return
+        viewModelScope.launch { settingsRepo.updateFps(fps) }
+    }
+
+    fun setBitrate(bitrate: BitratePreset) {
+        if (recorderState.value.status != RecordingStatus.IDLE) return
+        viewModelScope.launch { settingsRepo.updateBitrate(bitrate) }
+    }
+
+    fun setPipCorner(corner: PipCorner) {
+        viewModelScope.launch { settingsRepo.updatePipCorner(corner) }
+    }
+
+    fun setPipSizePercent(percent: Int) {
+        viewModelScope.launch { settingsRepo.updatePipSizePercent(percent) }
+    }
+
+    fun startRecordingWithProjection(resultCode: Int, data: Intent) {
+        coordinator.requestStartRecording(resultCode, data)
+    }
+
+    fun startCameraOnlyRecording() {
+        coordinator.requestStartRecording(null, null)
+    }
+
+    fun pauseOrResumeRecording() {
+        coordinator.requestPauseOrResume()
+    }
+
+    fun stopRecording() {
+        coordinator.requestStopRecording()
+    }
+
+    fun notifyCameraPermissionGranted() {
+        coordinator.notifyCameraPermissionGranted()
+    }
+
+    fun clearMessage() {
+        coordinator.clearError()
+    }
+
+    fun refreshGallery() {
+        viewModelScope.launch {
+            _isGalleryLoading.value = true
+            val list = coordinator.storageRepository.listRecordings()
+            _recordings.value = list
+            _isGalleryLoading.value = false
+
+            list.forEach { item ->
+                if (!_thumbnails.value.containsKey(item.id)) {
+                    val bmp = coordinator.storageRepository.loadThumbnail(item.uri)
+                    _thumbnails.update { current -> current + (item.id to bmp) }
+                }
+            }
+        }
+    }
+
+    fun deleteRecording(item: RecordedVideoItem) {
+        viewModelScope.launch {
+            if (coordinator.storageRepository.deleteRecording(item)) {
+                _thumbnails.update { it - item.id }
+                refreshGallery()
+            }
+        }
+    }
+
+    fun renameRecording(item: RecordedVideoItem, newName: String) {
+        viewModelScope.launch {
+            if (coordinator.storageRepository.renameRecording(item, newName)) {
+                refreshGallery()
+            }
+        }
+    }
+
+    fun buildShareIntent(item: RecordedVideoItem): Intent {
+        return coordinator.storageRepository.buildShareIntent(item)
+    }
+}
