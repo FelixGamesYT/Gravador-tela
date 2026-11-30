@@ -8,12 +8,14 @@ import androidx.lifecycle.viewModelScope
 import com.example.data.SettingsRepository
 import com.example.logging.AppLogger
 import com.example.logging.LogEntry
+import com.example.model.AspectRatioPreset
 import com.example.model.AudioSourceOption
 import com.example.model.BitratePreset
 import com.example.model.CameraFramingMode
 import com.example.model.CameraLens
 import com.example.model.CameraMirrorMode
 import com.example.model.CaptureMode
+import com.example.model.CompositionMode
 import com.example.model.HardwareCapabilities
 import com.example.model.PipCorner
 import com.example.model.RecordedVideoItem
@@ -88,6 +90,33 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     fun setOrientation(orientation: VideoOrientation) {
         if (recorderState.value.status != RecordingStatus.IDLE) return
         viewModelScope.launch { settingsRepo.updateOrientation(orientation) }
+    }
+
+    fun setCompositionMode(mode: CompositionMode) {
+        viewModelScope.launch { settingsRepo.updateCompositionMode(mode) }
+    }
+
+    fun setAspectPreset(preset: AspectRatioPreset) {
+        viewModelScope.launch { settingsRepo.updateAspectPreset(preset) }
+    }
+
+    fun setCustomDimensions(width: Int, height: Int) {
+        viewModelScope.launch { settingsRepo.updateCustomDimensions(width, height) }
+    }
+
+    fun setCropOffsets(offsetX: Float, offsetY: Float) {
+        viewModelScope.launch { settingsRepo.updateCropOffsets(offsetX, offsetY) }
+    }
+
+    fun setCropZoom(zoom: Float) {
+        viewModelScope.launch { settingsRepo.updateCropZoom(zoom) }
+    }
+
+    fun resetCrop() {
+        viewModelScope.launch {
+            settingsRepo.updateCropOffsets(0f, 0f)
+            settingsRepo.updateCropZoom(1f)
+        }
     }
 
     fun setFramingMode(framing: CameraFramingMode) {

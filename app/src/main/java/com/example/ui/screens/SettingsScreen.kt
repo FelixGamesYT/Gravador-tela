@@ -36,10 +36,13 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import com.example.model.AspectRatioPreset
 import com.example.model.AudioSourceOption
 import com.example.model.BitratePreset
 import com.example.model.CameraFramingMode
 import com.example.model.CameraMirrorMode
+import com.example.model.CaptureMode
+import com.example.model.CompositionMode
 import com.example.model.HardwareCapabilities
 import com.example.model.PipCorner
 import com.example.model.RecordingConfig

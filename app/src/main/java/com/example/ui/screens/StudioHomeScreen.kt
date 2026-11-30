@@ -785,10 +785,10 @@ private fun LiveCameraControlsDeck(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                val nextFraming = if (config.framingMode == CameraFramingMode.STRETCH_FILL) {
-                    CameraFramingMode.PROPORTIONAL_CROP
-                } else {
-                    CameraFramingMode.STRETCH_FILL
+                val nextFraming = when (config.framingMode) {
+                    CameraFramingMode.AUTO -> CameraFramingMode.STRETCH_FILL
+                    CameraFramingMode.STRETCH_FILL -> CameraFramingMode.PRESERVE_ASPECT
+                    CameraFramingMode.PRESERVE_ASPECT -> CameraFramingMode.AUTO
                 }
                 FilledTonalButton(
                     onClick = { onSelectFramingMode(nextFraming) },

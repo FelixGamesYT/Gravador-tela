@@ -8,12 +8,14 @@ import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
+import com.example.model.AspectRatioPreset
 import com.example.model.AudioSourceOption
 import com.example.model.BitratePreset
 import com.example.model.CameraFramingMode
 import com.example.model.CameraLens
 import com.example.model.CameraMirrorMode
 import com.example.model.CaptureMode
+import com.example.model.CompositionMode
 import com.example.model.PipCorner
 import com.example.model.RecordingConfig
 import com.example.model.VideoOrientation
@@ -29,6 +31,13 @@ class SettingsRepository(private val context: Context) {
         val CAPTURE_MODE = stringPreferencesKey("capture_mode")
         val CAMERA_LENS = stringPreferencesKey("camera_lens")
         val ORIENTATION = stringPreferencesKey("video_orientation")
+        val COMPOSITION_MODE = stringPreferencesKey("composition_mode")
+        val ASPECT_PRESET = stringPreferencesKey("aspect_preset")
+        val CUSTOM_WIDTH = intPreferencesKey("custom_width")
+        val CUSTOM_HEIGHT = intPreferencesKey("custom_height")
+        val CROP_OFFSET_X = floatPreferencesKey("crop_offset_x")
+        val CROP_OFFSET_Y = floatPreferencesKey("crop_offset_y")
+        val CROP_ZOOM = floatPreferencesKey("crop_zoom")
         val FRAMING_MODE = stringPreferencesKey("camera_framing_mode")
         val MIRROR_MODE = stringPreferencesKey("camera_mirror_mode")
         val AUTO_PIP = booleanPreferencesKey("auto_pip_when_recording")
@@ -45,6 +54,13 @@ class SettingsRepository(private val context: Context) {
             captureMode = prefs[Keys.CAPTURE_MODE]?.let { enumOrDefault(it, CaptureMode.SCREEN) } ?: CaptureMode.SCREEN,
             cameraLens = prefs[Keys.CAMERA_LENS]?.let { enumOrDefault(it, CameraLens.FRONT) } ?: CameraLens.FRONT,
             orientation = prefs[Keys.ORIENTATION]?.let { enumOrDefault(it, VideoOrientation.HORIZONTAL) } ?: VideoOrientation.HORIZONTAL,
+            compositionMode = prefs[Keys.COMPOSITION_MODE]?.let { enumOrDefault(it, CompositionMode.STRETCH) } ?: CompositionMode.STRETCH,
+            aspectPreset = prefs[Keys.ASPECT_PRESET]?.let { enumOrDefault(it, AspectRatioPreset.R_16_9) } ?: AspectRatioPreset.R_16_9,
+            customWidth = prefs[Keys.CUSTOM_WIDTH] ?: 1920,
+            customHeight = prefs[Keys.CUSTOM_HEIGHT] ?: 1080,
+            cropOffsetX = prefs[Keys.CROP_OFFSET_X] ?: 0f,
+            cropOffsetY = prefs[Keys.CROP_OFFSET_Y] ?: 0f,
+            cropZoom = prefs[Keys.CROP_ZOOM] ?: 1f,
             framingMode = prefs[Keys.FRAMING_MODE]?.let { enumOrDefault(it, CameraFramingMode.STRETCH_FILL) } ?: CameraFramingMode.STRETCH_FILL,
             mirrorMode = prefs[Keys.MIRROR_MODE]?.let { enumOrDefault(it, CameraMirrorMode.AUTO) } ?: CameraMirrorMode.AUTO,
             autoPipWhenRecording = prefs[Keys.AUTO_PIP] ?: true,
@@ -67,6 +83,34 @@ class SettingsRepository(private val context: Context) {
 
     suspend fun updateOrientation(orientation: VideoOrientation) {
         context.studioDataStore.edit { it[Keys.ORIENTATION] = orientation.name }
+    }
+
+    suspend fun updateCompositionMode(mode: CompositionMode) {
+        context.studioDataStore.edit { it[Keys.COMPOSITION_MODE] = mode.name }
+    }
+
+    suspend fun updateAspectPreset(preset: AspectRatioPreset) {
+        context.studioDataStore.edit { it[Keys.ASPECT_PRESET] = preset.name }
+    }
+
+    suspend fun updateCustomDimensions(width: Int, height: Int) {
+        context.studioDataStore.edit {
+            it[Keys.CUSTOM_WIDTH] = width.coerceAtLeast(320)
+            it[Keys.CUSTOM_HEIGHT] = height.coerceAtLeast(320)
+        }
+    }
+
+    suspend fun updateCropOffsets(offsetX: Float, offsetY: Float) {
+        context.studioDataStore.edit {
+            it[Keys.CROP_OFFSET_X] = offsetX.coerceIn(-1f, 1f)
+            it[Keys.CROP_OFFSET_Y] = offsetY.coerceIn(-1f, 1f)
+        }
+    }
+
+    suspend fun updateCropZoom(zoom: Float) {
+        context.studioDataStore.edit {
+            it[Keys.CROP_ZOOM] = zoom.coerceIn(1f, 3f)
+        }
     }
 
     suspend fun updateFramingMode(framing: CameraFramingMode) {

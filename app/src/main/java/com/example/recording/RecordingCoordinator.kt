@@ -159,6 +159,15 @@ class RecordingCoordinator private constructor(private val appContext: Context) 
         glEngine.setPipConfig(resolvedConfig.pipCorner, resolvedConfig.pipSizePercent)
         glEngine.setCameraFramingMode(resolvedConfig.framingMode)
         glEngine.setCameraMirrorMode(resolvedConfig.mirrorMode)
+        glEngine.setCompositionConfig(
+            resolvedConfig.compositionMode,
+            resolvedConfig.aspectPreset,
+            resolvedConfig.customWidth,
+            resolvedConfig.customHeight,
+            resolvedConfig.cropOffsetX,
+            resolvedConfig.cropOffsetY,
+            resolvedConfig.cropZoom
+        )
 
         val (screenW, screenH) = getCurrentScreenMetrics()
         _state.update {

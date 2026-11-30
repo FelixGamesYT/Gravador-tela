@@ -14,9 +14,11 @@ import android.os.Handler
 import android.os.HandlerThread
 import android.view.Surface
 import com.example.logging.AppLogger
+import com.example.model.AspectRatioPreset
 import com.example.model.CameraFramingMode
 import com.example.model.CameraMirrorMode
 import com.example.model.CaptureMode
+import com.example.model.CompositionMode
 import com.example.model.PipCorner
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
@@ -100,9 +102,28 @@ class StretchGlEngine {
     private var cameraMirrorMode: CameraMirrorMode = CameraMirrorMode.AUTO
 
     @Volatile
+    private var compositionMode: CompositionMode = CompositionMode.STRETCH
+    @Volatile
+    private var aspectPreset: AspectRatioPreset = AspectRatioPreset.R_16_9
+    @Volatile
+    private var customWidth: Int = 1920
+    @Volatile
+    private var customHeight: Int = 1080
+    @Volatile
+    private var cropOffsetX: Float = 0f
+    @Volatile
+    private var cropOffsetY: Float = 0f
+    @Volatile
+    private var cropZoom: Float = 1f
+
+    @Volatile
     private var hasScreenFrame: Boolean = false
     @Volatile
     private var hasCameraFrame: Boolean = false
+    @Volatile
+    private var screenSourceWidth: Int = 1920
+    @Volatile
+    private var screenSourceHeight: Int = 1080
 
     private var recordingStartNs: Long = 0L
     private var totalPausedNs: Long = 0L
@@ -204,8 +225,80 @@ class StretchGlEngine {
 
     fun configureScreenInputSize(width: Int, height: Int) {
         if (width <= 0 || height <= 0) return
+        screenSourceWidth = width
+        screenSourceHeight = height
         glHandler?.post {
             runCatching { screenSurfaceTexture?.setDefaultBufferSize(width, height) }
+        }
+    }
+
+    fun setCompositionConfig(
+        mode: CompositionMode,
+        preset: AspectRatioPreset,
+        custW: Int,
+        custH: Int,
+        offsetX: Float,
+        offsetY: Float,
+        zoom: Float
+    ) {
+        compositionMode = mode
+        aspectPreset = preset
+        customWidth = custW
+        customHeight = custH
+        cropOffsetX = offsetX
+        cropOffsetY = offsetY
+        cropZoom = zoom.coerceIn(1f, 3f)
+        glHandler?.post { renderPreviewOnly() }
+    }
+
+    private fun buildCompositionMatrix(outMatrix: FloatArray, srcW: Int, srcH: Int, targetW: Int, targetH: Int) {
+        Matrix.setIdentityM(outMatrix, 0)
+        if (compositionMode == CompositionMode.STRETCH) {
+            return
+        }
+
+        val targetAspect = when (aspectPreset) {
+            AspectRatioPreset.ORIGINAL -> if (srcH > 0) srcW.toFloat() / srcH.toFloat() else (16f / 9f)
+            AspectRatioPreset.CUSTOM -> if (customHeight > 0) customWidth.toFloat() / customHeight.toFloat() else (16f / 9f)
+            else -> aspectPreset.targetAspect()
+        }
+
+        val srcAspect = if (srcH > 0) srcW.toFloat() / srcH.toFloat() else (16f / 9f)
+        val effectiveMode = if (compositionMode == CompositionMode.AUTO) {
+            if (kotlin.math.abs(srcAspect - targetAspect) > 0.08f) CompositionMode.CROP else CompositionMode.STRETCH
+        } else {
+            compositionMode
+        }
+
+        if (srcW <= 0 || srcH <= 0 || targetW <= 0 || targetH <= 0) return
+
+        when (effectiveMode) {
+            CompositionMode.PRESERVE -> {
+                var scaleX = 1f
+                var scaleY = 1f
+                val vpAspect = targetW.toFloat() / targetH.toFloat()
+                if (srcAspect > vpAspect * 1.01f) {
+                    scaleY = vpAspect / srcAspect
+                } else if (srcAspect < vpAspect * 0.99f) {
+                    scaleX = srcAspect / vpAspect
+                }
+                Matrix.scaleM(outMatrix, 0, scaleX, scaleY, 1f)
+            }
+            CompositionMode.CROP -> {
+                val vpAspect = targetW.toFloat() / targetH.toFloat()
+                var scaleX = 1f
+                var scaleY = 1f
+                if (srcAspect > vpAspect) {
+                    scaleX = vpAspect / srcAspect
+                } else {
+                    scaleY = srcAspect / vpAspect
+                }
+                scaleX *= cropZoom
+                scaleY *= cropZoom
+                Matrix.translateM(outMatrix, 0, cropOffsetX, cropOffsetY, 0f)
+                Matrix.scaleM(outMatrix, 0, scaleX, scaleY, 1f)
+            }
+            else -> {}
         }
     }
 
@@ -553,31 +646,35 @@ class StretchGlEngine {
     private fun drawScene(viewportWidth: Int, viewportHeight: Int, isForPreview: Boolean) {
         GLES20.glViewport(0, 0, viewportWidth, viewportHeight)
         GLES20.glDisable(GLES20.GL_SCISSOR_TEST)
-        GLES20.glClearColor(0.035f, 0.043f, 0.063f, 1.0f)
+        GLES20.glClearColor(0.0f, 0.0f, 0.0f, 1.0f)
         GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
 
         when (currentMode) {
             CaptureMode.SCREEN -> {
                 if (hasScreenFrame && !isForPreview) {
-                    drawFullQuad(screenTexId, screenStMatrix)
+                    buildCompositionMatrix(workPosMatrix, screenSourceWidth, screenSourceHeight, viewportWidth, viewportHeight)
+                    drawTexturedQuad(screenTexId, workPosMatrix, screenStMatrix)
                 }
             }
             CaptureMode.CAMERA -> {
                 if (hasCameraFrame) {
+                    buildCompositionMatrix(workPosMatrix, cameraSourceWidth, cameraSourceHeight, viewportWidth, viewportHeight)
                     buildCameraTexMatrix(workTexMatrix, viewportWidth, viewportHeight)
-                    drawFullQuad(cameraTexId, workTexMatrix)
+                    drawTexturedQuad(cameraTexId, workPosMatrix, workTexMatrix)
                 }
             }
             CaptureMode.SCREEN_AND_CAMERA -> {
                 // Avoid VirtualDisplay -> TextureView infinite feedback loop in preview while app is visible
                 if (isForPreview) {
                     if (hasCameraFrame) {
+                        buildCompositionMatrix(workPosMatrix, cameraSourceWidth, cameraSourceHeight, viewportWidth, viewportHeight)
                         buildCameraTexMatrix(workTexMatrix, viewportWidth, viewportHeight)
-                        drawFullQuad(cameraTexId, workTexMatrix)
+                        drawTexturedQuad(cameraTexId, workPosMatrix, workTexMatrix)
                     }
                 } else {
                     if (hasScreenFrame) {
-                        drawFullQuad(screenTexId, screenStMatrix)
+                        buildCompositionMatrix(workPosMatrix, screenSourceWidth, screenSourceHeight, viewportWidth, viewportHeight)
+                        drawTexturedQuad(screenTexId, workPosMatrix, screenStMatrix)
                     }
                     if (hasCameraFrame) {
                         val pipW = ((pipSizePercent / 100f) * viewportWidth).toInt().coerceAtLeast(16)
@@ -668,7 +765,7 @@ class StretchGlEngine {
         }
 
         Matrix.setIdentityM(workCropMatrix, 0)
-        if (cameraFramingMode == CameraFramingMode.PROPORTIONAL_CROP &&
+        if (cameraFramingMode == CameraFramingMode.PRESERVE_ASPECT &&
             cameraSourceWidth > 0 && cameraSourceHeight > 0 &&
             targetWidth > 0 && targetHeight > 0
         ) {

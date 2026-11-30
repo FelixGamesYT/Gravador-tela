@@ -18,9 +18,28 @@ enum class VideoOrientation(val label: String, val ratioText: String) {
     VERTICAL("Vertical", "9:16")
 }
 
-enum class CameraFramingMode(val label: String, val shortLabel: String) {
-    STRETCH_FILL("Esticar Total (Sem Bordas)", "Esticar"),
-    PROPORTIONAL_CROP("Proporcional (Sem Distorção)", "Proporcional")
+enum class CompositionMode(val label: String, val shortLabel: String) {
+    STRETCH("Esticar", "Esticar"),
+    CROP("Recortar", "Recortar"),
+    PRESERVE("Preservar Proporção", "Preservar"),
+    AUTO("Automático", "Auto")
+}
+
+enum class AspectRatioPreset(val label: String, val widthRatio: Int, val heightRatio: Int) {
+    ORIGINAL("Padrão (Original)", 0, 0),
+    R_16_9("16:9", 16, 9),
+    R_9_16("9:16", 9, 16),
+    R_4_3("4:3", 4, 3),
+    R_3_4("3:4", 3, 4),
+    R_1_1("1:1", 1, 1),
+    R_3_2("3:2", 3, 2),
+    R_2_3("2:3", 2, 3),
+    R_4_5("4:5", 4, 5),
+    R_21_9("21:9", 21, 9),
+    R_9_21("9:21", 9, 21),
+    CUSTOM("Personalizado", -1, -1);
+
+    fun targetAspect(): Float = if (widthRatio > 0 && heightRatio > 0) widthRatio.toFloat() / heightRatio.toFloat() else (16f / 9f)
 }
 
 enum class CameraMirrorMode(val label: String, val shortLabel: String) {
@@ -84,6 +103,13 @@ data class RecordingConfig(
     val captureMode: CaptureMode = CaptureMode.SCREEN,
     val cameraLens: CameraLens = CameraLens.FRONT,
     val orientation: VideoOrientation = VideoOrientation.HORIZONTAL,
+    val compositionMode: CompositionMode = CompositionMode.STRETCH,
+    val aspectPreset: AspectRatioPreset = AspectRatioPreset.R_16_9,
+    val customWidth: Int = 1920,
+    val customHeight: Int = 1080,
+    val cropOffsetX: Float = 0f,
+    val cropOffsetY: Float = 0f,
+    val cropZoom: Float = 1f,
     val framingMode: CameraFramingMode = CameraFramingMode.STRETCH_FILL,
     val mirrorMode: CameraMirrorMode = CameraMirrorMode.AUTO,
     val autoPipWhenRecording: Boolean = true,
@@ -94,11 +120,35 @@ data class RecordingConfig(
     val pipCorner: PipCorner = PipCorner.BOTTOM_RIGHT,
     val pipSizePercent: Int = 28
 ) {
-    fun outputWidth(): Int =
-        if (orientation == VideoOrientation.HORIZONTAL) resolution.width else resolution.height
+    fun outputWidth(): Int {
+        if (aspectPreset == AspectRatioPreset.ORIGINAL) {
+            return resolution.width
+        }
+        if (aspectPreset == AspectRatioPreset.CUSTOM) {
+            return customWidth.coerceAtLeast(320)
+        }
+        val aspect = aspectPreset.targetAspect()
+        return if (orientation == VideoOrientation.HORIZONTAL) {
+            if (aspect >= 1f) resolution.width else (resolution.height * aspect).toInt()
+        } else {
+            if (aspect <= 1f) resolution.height else (resolution.width / aspect).toInt()
+        }
+    }
 
-    fun outputHeight(): Int =
-        if (orientation == VideoOrientation.HORIZONTAL) resolution.height else resolution.width
+    fun outputHeight(): Int {
+        if (aspectPreset == AspectRatioPreset.ORIGINAL) {
+            return resolution.height
+        }
+        if (aspectPreset == AspectRatioPreset.CUSTOM) {
+            return customHeight.coerceAtLeast(320)
+        }
+        val aspect = aspectPreset.targetAspect()
+        return if (orientation == VideoOrientation.HORIZONTAL) {
+            if (aspect >= 1f) (resolution.width / aspect).toInt() else resolution.height
+        } else {
+            if (aspect <= 1f) resolution.height else (resolution.width * aspect).toInt()
+        }
+    }
 
     fun outputTag(): String = "${outputWidth()}×${outputHeight()}"
 
