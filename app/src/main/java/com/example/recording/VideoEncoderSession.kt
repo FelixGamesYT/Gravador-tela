@@ -57,7 +57,7 @@ class VideoEncoderSession(
                     outIndex == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
                         if (!formatAdded) {
                             muxerCoordinator.addVideoTrack(encoder.outputFormat)
-                            muxerCoordinator.waitUntilStarted(2000L)
+                            muxerCoordinator.waitUntilStarted(4000L)
                             formatAdded = true
                         }
                     }

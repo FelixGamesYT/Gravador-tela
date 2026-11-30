@@ -2,6 +2,7 @@ package com.example
 
 import com.example.model.BitratePreset
 import com.example.model.RecordingConfig
+import com.example.model.VideoOrientation
 import com.example.model.VideoResolutionPreset
 import com.example.ui.screens.formatChronometer
 import org.junit.Assert.assertEquals
@@ -20,6 +21,21 @@ class ExampleUnitTest {
             )
             assertTrue(preset.width > 0 && preset.height > 0)
         }
+    }
+
+    @Test
+    fun orientationOutputsExactHorizontal16By9OrVertical9By16() {
+        val horizontal = RecordingConfig(
+            resolution = VideoResolutionPreset.P1080,
+            orientation = VideoOrientation.HORIZONTAL
+        )
+        assertEquals(1920, horizontal.outputWidth())
+        assertEquals(1080, horizontal.outputHeight())
+
+        val vertical = horizontal.copy(orientation = VideoOrientation.VERTICAL)
+        assertEquals(1080, vertical.outputWidth())
+        assertEquals(1920, vertical.outputHeight())
+        assertEquals(vertical.outputWidth() * 16, vertical.outputHeight() * 9)
     }
 
     @Test

@@ -40,6 +40,7 @@ import com.example.model.HardwareCapabilities
 import com.example.model.PipCorner
 import com.example.model.RecordingConfig
 import com.example.model.RecordingStatus
+import com.example.model.VideoOrientation
 import com.example.model.VideoResolutionPreset
 import com.example.ui.theme.BroadcastCrimson
 import com.example.ui.theme.StudioBorder
@@ -58,6 +59,7 @@ fun SettingsScreen(
     config: RecordingConfig,
     status: RecordingStatus,
     capabilities: HardwareCapabilities,
+    onSelectOrientation: (VideoOrientation) -> Unit,
     onSelectResolution: (VideoResolutionPreset) -> Unit,
     onSelectFps: (Int) -> Unit,
     onSelectBitrate: (BitratePreset) -> Unit,
@@ -88,7 +90,7 @@ fun SettingsScreen(
                     color = StudioTextPrimary
                 )
                 Text(
-                    text = "Encoder AVC: ${capabilities.encoderName} • Proporção travada em 16:9",
+                    text = "Encoder AVC: ${capabilities.encoderName} • Saída ${config.orientation.label} (${config.orientation.ratioText})",
                     style = MaterialTheme.typography.bodyMedium,
                     color = StudioTextSecondary
                 )
@@ -101,7 +103,7 @@ fun SettingsScreen(
                     border = BorderStroke(1.dp, TelemetryCyan.copy(alpha = 0.4f))
                 ) {
                     Text(
-                        text = "Pare a gravação atual para alterar resolução, FPS, bitrate ou áudio.",
+                        text = "Pare a gravação atual para alterar orientação, resolução, FPS, bitrate ou áudio.",
                         style = MaterialTheme.typography.bodyMedium,
                         color = StudioTextPrimary,
                         modifier = Modifier.padding(12.dp)
@@ -109,8 +111,28 @@ fun SettingsScreen(
                 }
             }
 
-            // 1. Resolução 16:9 (Hardware-checked)
-            SettingsSection(title = "RESOLUÇÃO DE EXPORTAÇÃO (16:9 REAL)") {
+            SettingsSection(title = "ORIENTAÇÃO DO VÍDEO") {
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    VideoOrientation.entries.forEach { orient ->
+                        FilterChip(
+                            selected = config.orientation == orient,
+                            onClick = { onSelectOrientation(orient) },
+                            enabled = isIdle,
+                            label = { Text("${orient.label} (${orient.ratioText})") },
+                            colors = FilterChipDefaults.filterChipColors(
+                                selectedContainerColor = TelemetryCyanContainer,
+                                selectedLabelColor = TelemetryCyan
+                            )
+                        )
+                    }
+                }
+            }
+
+            // 1. Resolução (Hardware-checked)
+            SettingsSection(title = "RESOLUÇÃO DE EXPORTAÇÃO (${config.orientation.ratioText})") {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     capabilities.resolutions.forEach { support ->
                         val selected = config.resolution == support.preset

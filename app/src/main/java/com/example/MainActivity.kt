@@ -2,6 +2,7 @@ package com.example
 
 import android.Manifest
 import android.app.Activity
+import android.app.PictureInPictureParams
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
@@ -12,6 +13,7 @@ import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
+import android.util.Rational
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -63,7 +65,9 @@ import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
+import androidx.core.app.PictureInPictureModeChangedInfo
 import androidx.core.content.ContextCompat
+import androidx.core.util.Consumer
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.navigation.NavGraph.Companion.findStartDestination
@@ -73,6 +77,8 @@ import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
 import com.example.logging.AppLogger
 import com.example.model.CaptureMode
+import com.example.model.VideoOrientation
+import com.example.ui.components.StretchPreviewViewport
 import com.example.ui.screens.GalleryScreen
 import com.example.ui.screens.LogsScreen
 import com.example.ui.screens.SettingsScreen
@@ -94,22 +100,68 @@ const val ROUTE_SETTINGS = "settings"
 const val ROUTE_LOGS = "logs"
 
 class MainActivity : ComponentActivity() {
+
+    companion object {
+        const val EXTRA_OPEN_SELF_VIEW = "extra_open_self_view"
+    }
+
+    private val isInPipState = mutableStateOf(false)
+    private val openSelfViewTrigger = mutableStateOf(0)
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge(
             statusBarStyle = SystemBarStyle.dark(StudioBg.toArgb()),
             navigationBarStyle = SystemBarStyle.dark(StudioSurface.toArgb())
         )
+        addOnPictureInPictureModeChangedListener(Consumer<PictureInPictureModeChangedInfo> { info ->
+            isInPipState.value = info.isInPictureInPictureMode
+        })
+        if (intent?.getBooleanExtra(EXTRA_OPEN_SELF_VIEW, false) == true) {
+            openSelfViewTrigger.value += 1
+        }
         setContent {
             StretchCastTheme {
-                StretchCastApp()
+                StretchCastApp(
+                    isInPipMode = isInPipState.value,
+                    openSelfViewTrigger = openSelfViewTrigger.value,
+                    onRequestPipMode = { orientation ->
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                            val ratio = if (orientation == VideoOrientation.HORIZONTAL) {
+                                Rational(16, 9)
+                            } else {
+                                Rational(9, 16)
+                            }
+                            runCatching {
+                                enterPictureInPictureMode(
+                                    PictureInPictureParams.Builder()
+                                        .setAspectRatio(ratio)
+                                        .build()
+                                )
+                            }.onFailure {
+                                AppLogger.w("MainActivity", "PiP não suportado neste dispositivo: ${it.message}")
+                            }
+                        }
+                    }
+                )
             }
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        if (intent.getBooleanExtra(EXTRA_OPEN_SELF_VIEW, false)) {
+            openSelfViewTrigger.value += 1
         }
     }
 }
 
 @Composable
 fun StretchCastApp(
+    isInPipMode: Boolean,
+    openSelfViewTrigger: Int,
+    onRequestPipMode: (VideoOrientation) -> Unit,
     viewModel: StudioViewModel = viewModel()
 ) {
     val context = LocalContext.current
@@ -133,6 +185,18 @@ fun StretchCastApp(
     }
     var permissionDialogMessage by remember { mutableStateOf<String?>(null) }
     var pendingRecordAfterPermissions by remember { mutableStateOf(false) }
+
+    if (isInPipMode) {
+        StretchPreviewViewport(
+            coordinator = viewModel.coordinator,
+            config = config,
+            recorderState = recorderState,
+            hasCameraPermission = hasCameraPermission,
+            onRequestCameraPermission = {},
+            isPipWindowMode = true
+        )
+        return
+    }
 
     val projectionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.StartActivityForResult()
@@ -226,6 +290,12 @@ fun StretchCastApp(
         }
     }
 
+    LaunchedEffect(openSelfViewTrigger) {
+        if (openSelfViewTrigger > 0 && currentRoute != ROUTE_STUDIO) {
+            navigateTab(ROUTE_STUDIO)
+        }
+    }
+
     BoxWithConstraints(
         modifier = Modifier
             .fillMaxSize()
@@ -273,8 +343,10 @@ fun StretchCastApp(
                             hasCameraPermission = hasCameraPermission,
                             recordingsCount = recordings.size,
                             onSelectMode = { viewModel.setCaptureMode(it) },
+                            onSelectOrientation = { viewModel.setOrientation(it) },
                             onToggleCameraLens = { viewModel.toggleCameraLens() },
                             onCycleAudioSource = { viewModel.cycleAudioSource() },
+                            onEnterCameraPipWindow = { onRequestPipMode(config.orientation) },
                             onStartRecording = { initiateRecordingFlow() },
                             onPauseOrResume = { viewModel.pauseOrResumeRecording() },
                             onStopRecording = { viewModel.stopRecording() },
@@ -297,7 +369,7 @@ fun StretchCastApp(
                             onShare = { item ->
                                 val shareIntent = viewModel.buildShareIntent(item)
                                 context.startActivity(
-                                    Intent.createChooser(shareIntent, "Compartilhar vídeo 16:9")
+                                    Intent.createChooser(shareIntent, "Compartilhar vídeo")
                                 )
                             },
                             onRename = { item, newName -> viewModel.renameRecording(item, newName) },
@@ -310,6 +382,7 @@ fun StretchCastApp(
                             config = config,
                             status = recorderState.status,
                             capabilities = hardwareCapabilities,
+                            onSelectOrientation = { viewModel.setOrientation(it) },
                             onSelectResolution = { viewModel.setResolution(it) },
                             onSelectFps = { viewModel.setFps(it) },
                             onSelectBitrate = { viewModel.setBitrate(it) },

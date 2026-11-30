@@ -19,18 +19,26 @@ import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
 import com.example.MainActivity
 import com.example.R
+import com.example.data.SettingsRepository
 import com.example.logging.AppLogger
 import com.example.model.RecordingStatus
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
 
 class RecordingForegroundService : Service() {
 
     private lateinit var coordinator: RecordingCoordinator
+    private lateinit var settingsRepository: SettingsRepository
     private lateinit var notificationManager: NotificationManager
     private val mainHandler = Handler(Looper.getMainLooper())
+    private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     override fun onCreate() {
         super.onCreate()
         coordinator = RecordingCoordinator.getInstance(applicationContext)
+        settingsRepository = SettingsRepository(applicationContext)
         notificationManager = getSystemService(NotificationManager::class.java)
         ensureChannel()
     }
@@ -47,6 +55,11 @@ class RecordingForegroundService : Service() {
             ACTION_RESUME -> {
                 coordinator.resumeRecordingInternal()
                 updateNotification(RecordingStatus.RECORDING)
+            }
+            ACTION_SWITCH_CAMERA -> {
+                val nextLens = coordinator.switchCameraLensLive()
+                serviceScope.launch { settingsRepository.updateCameraLens(nextLens) }
+                updateNotification(coordinator.state.value.status)
             }
             ACTION_STOP -> {
                 coordinator.stopRecordingInternal {
@@ -77,7 +90,6 @@ class RecordingForegroundService : Service() {
         val fgsTypes = computeForegroundServiceTypes()
 
         try {
-            // CRITICAL: Call startForeground immediately on main thread before MediaProjection
             ServiceCompat.startForeground(this, NOTIFICATION_ID, notification, fgsTypes)
         } catch (e: Throwable) {
             AppLogger.e("ForegroundService", "Falha em startForeground (types=$fgsTypes)", e)
@@ -85,7 +97,6 @@ class RecordingForegroundService : Service() {
             return
         }
 
-        // Dispatch heavy initialization off Main Thread so onStartCommand returns immediately
         coordinator.startRecordingAsync(
             projectionResultCode = resultCode,
             projectionData = resultData,
@@ -129,6 +140,8 @@ class RecordingForegroundService : Service() {
     private fun updateNotification(status: RecordingStatus) {
         runCatching {
             notificationManager.notify(NOTIFICATION_ID, buildNotification(status))
+        }.onFailure {
+            AppLogger.e("ForegroundService", "Erro ao atualizar notificação", it)
         }
     }
 
@@ -139,40 +152,46 @@ class RecordingForegroundService : Service() {
             100,
             Intent(this, MainActivity::class.java).apply {
                 flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+                putExtra(MainActivity.EXTRA_OPEN_SELF_VIEW, true)
             },
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
         val pauseOrResumeAction = if (status == RecordingStatus.PAUSED) {
             NotificationCompat.Action.Builder(
-                android.R.drawable.ic_media_play,
+                R.drawable.ic_notif_play,
                 getString(R.string.notif_action_resume),
                 servicePendingIntent(ACTION_RESUME, 101)
             ).build()
         } else {
             NotificationCompat.Action.Builder(
-                android.R.drawable.ic_media_pause,
+                R.drawable.ic_notif_pause,
                 getString(R.string.notif_action_pause),
                 servicePendingIntent(ACTION_PAUSE, 102)
             ).build()
         }
 
         val stopAction = NotificationCompat.Action.Builder(
-            android.R.drawable.ic_menu_close_clear_cancel,
+            R.drawable.ic_notif_stop,
             getString(R.string.notif_action_stop),
             servicePendingIntent(ACTION_STOP, 103)
         ).build()
 
         val title = if (status == RecordingStatus.PAUSED) {
-            getString(R.string.notif_title_paused)
+            "StretchCast em pausa • ${config.orientation.label} ${config.orientation.ratioText}"
         } else {
-            getString(R.string.notif_title_recording)
+            "StretchCast gravando • ${config.orientation.label} ${config.orientation.ratioText}"
         }
 
-        val contentText = "${config.captureMode.label} • ${config.resolution.shortTag} (${config.fps} FPS)"
+        val cameraLabel = if (config.captureMode.usesCamera) {
+            " (${config.cameraLens.label})"
+        } else {
+            ""
+        }
+        val contentText = "${config.captureMode.label}$cameraLabel • ${config.outputTag()} • ${config.fps} FPS"
 
-        return NotificationCompat.Builder(this, CHANNEL_ID)
-            .setSmallIcon(R.mipmap.ic_launcher)
+        val builder = NotificationCompat.Builder(this, CHANNEL_ID)
+            .setSmallIcon(R.drawable.ic_stat_recording)
             .setContentTitle(title)
             .setContentText(contentText)
             .setOngoing(true)
@@ -183,7 +202,24 @@ class RecordingForegroundService : Service() {
             .setContentIntent(openAppIntent)
             .addAction(pauseOrResumeAction)
             .addAction(stopAction)
-            .build()
+
+        if (config.captureMode.usesCamera) {
+            val switchCamAction = NotificationCompat.Action.Builder(
+                R.drawable.ic_notif_camera,
+                if (config.cameraLens.name == "FRONT") "Usar Traseira" else "Usar Frontal",
+                servicePendingIntent(ACTION_SWITCH_CAMERA, 104)
+            ).build()
+            builder.addAction(switchCamAction)
+        } else {
+            val openSelfViewAction = NotificationCompat.Action.Builder(
+                R.drawable.ic_notif_camera,
+                "Abrir App",
+                openAppIntent
+            ).build()
+            builder.addAction(openSelfViewAction)
+        }
+
+        return builder.build()
     }
 
     private fun servicePendingIntent(action: String, requestCode: Int): PendingIntent {
@@ -217,6 +253,7 @@ class RecordingForegroundService : Service() {
         const val ACTION_PAUSE = "com.example.recording.ACTION_PAUSE"
         const val ACTION_RESUME = "com.example.recording.ACTION_RESUME"
         const val ACTION_STOP = "com.example.recording.ACTION_STOP"
+        const val ACTION_SWITCH_CAMERA = "com.example.recording.ACTION_SWITCH_CAMERA"
 
         const val EXTRA_RESULT_CODE = "extra_result_code"
         const val EXTRA_RESULT_DATA = "extra_result_data"

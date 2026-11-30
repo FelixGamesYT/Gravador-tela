@@ -18,7 +18,7 @@ import com.example.data.OutputMediaTarget
 import com.example.data.VideoStorageRepository
 import com.example.logging.AppLogger
 import com.example.model.AudioSourceOption
-import com.example.model.CaptureMode
+import com.example.model.CameraLens
 import com.example.model.HardwareCapabilities
 import com.example.model.RecorderState
 import com.example.model.RecordingConfig
@@ -80,6 +80,7 @@ class RecordingCoordinator private constructor(private val appContext: Context) 
 
     private val isStartingOrStopping = AtomicBoolean(false)
     private var isPreviewVisible = false
+    private var activePreviewToken: SurfaceTexture? = null
     private var currentConfig = RecordingConfig()
 
     private var mediaProjection: MediaProjection? = null
@@ -122,7 +123,7 @@ class RecordingCoordinator private constructor(private val appContext: Context) 
                 glEngine.configureScreenInputSize(width, height)
                 runCatching { virtualDisplay?.resize(width, height, getScreenDensityDpi()) }
                 _state.update { it.copy(sourceWidth = width, sourceHeight = height) }
-                AppLogger.i(tag, "Resolução capturada alterada: ${width}x${height} -> mantendo saída 16:9")
+                AppLogger.i(tag, "Resolução capturada alterada: ${width}x${height} -> mantendo saída ${currentConfig.orientation.ratioText}")
             }
         }
 
@@ -170,6 +171,16 @@ class RecordingCoordinator private constructor(private val appContext: Context) 
         }
     }
 
+    fun switchCameraLensLive(): CameraLens {
+        val nextLens = if (currentConfig.cameraLens == CameraLens.FRONT) {
+            CameraLens.BACK
+        } else {
+            CameraLens.FRONT
+        }
+        applyConfig(currentConfig.copy(cameraLens = nextLens))
+        return nextLens
+    }
+
     fun notifyCameraPermissionGranted() {
         if (isPreviewVisible && currentConfig.captureMode.usesCamera && hasCameraPermission()) {
             cameraController.startCamera(currentConfig.cameraLens)
@@ -184,6 +195,7 @@ class RecordingCoordinator private constructor(private val appContext: Context) 
     }
 
     fun onPreviewAttached(surfaceTexture: SurfaceTexture, width: Int, height: Int) {
+        activePreviewToken = surfaceTexture
         isPreviewVisible = true
         glEngine.attachPreviewSurface(surfaceTexture, width, height)
         if (_state.value.status == RecordingStatus.IDLE &&
@@ -199,11 +211,14 @@ class RecordingCoordinator private constructor(private val appContext: Context) 
     }
 
     fun onPreviewDetached(surfaceTextureToRelease: SurfaceTexture? = null) {
-        isPreviewVisible = false
-        glEngine.detachPreviewSurface(surfaceTextureToRelease)
-        if (_state.value.status == RecordingStatus.IDLE) {
-            cameraController.stopCamera()
+        if (surfaceTextureToRelease == null || surfaceTextureToRelease === activePreviewToken) {
+            activePreviewToken = null
+            isPreviewVisible = false
+            if (_state.value.status == RecordingStatus.IDLE) {
+                cameraController.stopCamera()
+            }
         }
+        glEngine.detachPreviewSurface(surfaceTextureToRelease)
     }
 
     fun requestStartRecording(projectionResultCode: Int?, projectionData: Intent?) {
@@ -245,10 +260,6 @@ class RecordingCoordinator private constructor(private val appContext: Context) 
         _state.update { it.copy(errorMessage = null, statusNote = null) }
     }
 
-    /**
-     * Runs heavy recording initialization strictly off the Main Thread (Dispatchers.IO)
-     * to guarantee zero ANRs on both StretchCast and Android System UI.
-     */
     internal fun startRecordingAsync(
         projectionResultCode: Int?,
         projectionData: Intent?,
@@ -277,9 +288,11 @@ class RecordingCoordinator private constructor(private val appContext: Context) 
     ) {
         val config = currentConfig
         val (screenW, screenH) = getCurrentScreenMetrics()
+        val outWidth = config.outputWidth()
+        val outHeight = config.outputHeight()
         AppLogger.i(
             tag,
-            "Iniciando gravação: modo=${config.captureMode.name}, res=${config.resolution.shortTag}, fps=${config.fps}, audio=${config.audioSource.name}"
+            "Iniciando gravação: modo=${config.captureMode.name}, orient=${config.orientation.name}, res=${outWidth}x${outHeight}, fps=${config.fps}, audio=${config.audioSource.name}"
         )
 
         if (!glEngine.ensureSurfacesReady(3000L)) {
@@ -316,8 +329,6 @@ class RecordingCoordinator private constructor(private val appContext: Context) 
             mediaProjection = projection
         }
 
-        val outWidth = config.resolution.width
-        val outHeight = config.resolution.height
         val target = storageRepository.createOutputTarget(outWidth, outHeight)
         if (target == null) {
             cleanupFailedStart()
@@ -429,7 +440,7 @@ class RecordingCoordinator private constructor(private val appContext: Context) 
                     errorMessage = null
                 )
             }
-            AppLogger.i(tag, "Gravação ativa em ${outWidth}x${outHeight} (16:9).")
+            AppLogger.i(tag, "Gravação ativa em ${outWidth}x${outHeight} (${config.orientation.ratioText}).")
             onStarted()
         } catch (e: Throwable) {
             AppLogger.e(tag, "Falha ao iniciar sessão de gravação", e)
@@ -521,7 +532,7 @@ class RecordingCoordinator private constructor(private val appContext: Context) 
                     elapsedMs = 0L,
                     audioLevel = 0f,
                     lastSavedUri = if (wroteData) target?.uri else it.lastSavedUri,
-                    statusNote = if (wroteData) "Vídeo 16:9 salvo em Movies/StretchCast" else "Gravação vazia descartada"
+                    statusNote = if (wroteData) "Vídeo ${currentConfig.orientation.ratioText} salvo em Movies/StretchCast" else "Gravação vazia descartada"
                 )
             }
             onStopped()

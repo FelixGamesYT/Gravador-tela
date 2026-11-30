@@ -18,6 +18,7 @@ import com.example.model.RecordedVideoItem
 import com.example.model.RecorderState
 import com.example.model.RecordingConfig
 import com.example.model.RecordingStatus
+import com.example.model.VideoOrientation
 import com.example.model.VideoResolutionPreset
 import com.example.recording.RecordingCoordinator
 import kotlinx.coroutines.Dispatchers
@@ -80,6 +81,11 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
             CameraLens.FRONT
         }
         viewModelScope.launch { settingsRepo.updateCameraLens(next) }
+    }
+
+    fun setOrientation(orientation: VideoOrientation) {
+        if (recorderState.value.status != RecordingStatus.IDLE) return
+        viewModelScope.launch { settingsRepo.updateOrientation(orientation) }
     }
 
     fun setAudioSource(source: AudioSourceOption) {
@@ -197,7 +203,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
             val st = recorderState.value
             AppLogger.i(
                 "Diagnóstico",
-                "Snapshot gerado | status=${st.status.name}, modo=${cfg.captureMode.name}, res=${cfg.resolution.shortTag}@${cfg.fps}fps, encoder=${caps.encoderName}, max=${caps.maxSupportedWidth}x${caps.maxSupportedHeight}, mic/interno=${cfg.audioSource.name}"
+                "Snapshot gerado | status=${st.status.name}, modo=${cfg.captureMode.name}, orient=${cfg.orientation.name}, res=${cfg.outputTag()}@${cfg.fps}fps, encoder=${caps.encoderName}, max=${caps.maxSupportedWidth}x${caps.maxSupportedHeight}, mic/interno=${cfg.audioSource.name}"
             )
         }
     }
@@ -223,7 +229,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
             appendLine("Resolução Máx Hardware: ${caps.maxSupportedWidth}x${caps.maxSupportedHeight}")
             appendLine("Câmeras: Frontal=${caps.hasFrontCamera}, Traseira=${caps.hasBackCamera}")
             appendLine("Áudio Interno Suportado: ${caps.supportsInternalAudio}")
-            appendLine("Config Ativa: modo=${cfg.captureMode.name}, lente=${cfg.cameraLens.name}, res=${cfg.resolution.shortTag}, fps=${cfg.fps}, audio=${cfg.audioSource.name}")
+            appendLine("Config Ativa: modo=${cfg.captureMode.name}, orient=${cfg.orientation.name}, lente=${cfg.cameraLens.name}, res=${cfg.outputTag()}, fps=${cfg.fps}, audio=${cfg.audioSource.name}")
             append("Status Atual: ${st.status.name}")
         }
     }

@@ -17,6 +17,7 @@ import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -110,7 +111,7 @@ fun GalleryScreen(
             ) {
                 Column {
                     Text(
-                        text = "Galeria 16:9",
+                        text = "Galeria",
                         style = MaterialTheme.typography.headlineSmall,
                         color = StudioTextPrimary
                     )
@@ -161,7 +162,7 @@ fun GalleryScreen(
                         )
                         Spacer(modifier = Modifier.height(4.dp))
                         Text(
-                            text = "Inicie uma gravação de tela ou câmera no Estúdio. Todos os vídeos são salvos localmente em proporção real 16:9.",
+                            text = "Inicie uma gravação de tela ou câmera no Estúdio. Os vídeos são salvos localmente em 16:9 horizontal ou 9:16 vertical.",
                             style = MaterialTheme.typography.bodyMedium,
                             color = StudioTextSecondary,
                             textAlign = TextAlign.Center
@@ -277,72 +278,90 @@ private fun RecordingCard(
             .testTag("recording_card_${item.id}")
     ) {
         Column(modifier = Modifier.padding(12.dp)) {
+            val isVerticalVideo = item.height > item.width && item.width > 0
+            val videoAspect = if (item.width > 0 && item.height > 0) {
+                (item.width.toFloat() / item.height.toFloat()).coerceIn(0.45f, 2.2f)
+            } else {
+                16f / 9f
+            }
             Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .aspectRatio(16f / 9f)
-                    .clip(RoundedCornerShape(12.dp))
-                    .background(StudioSurfaceHighlight)
-                    .clickable(onClick = onPlay),
+                modifier = Modifier.fillMaxWidth(),
                 contentAlignment = Alignment.Center
             ) {
-                if (thumbnail != null) {
-                    Image(
-                        bitmap = thumbnail.asImageBitmap(),
-                        contentDescription = item.displayName,
-                        contentScale = ContentScale.FillBounds,
-                        modifier = Modifier.fillMaxSize()
-                    )
-                } else {
-                    Icon(
-                        imageVector = Icons.Default.VideoLibrary,
-                        contentDescription = null,
-                        tint = StudioTextMuted,
-                        modifier = Modifier.size(36.dp)
-                    )
-                }
-
                 Box(
                     modifier = Modifier
-                        .size(48.dp)
-                        .clip(CircleShape)
-                        .background(Color.Black.copy(alpha = 0.65f))
-                        .border(1.5.dp, Color.White.copy(alpha = 0.8f), CircleShape),
+                        .then(
+                            if (isVerticalVideo) {
+                                Modifier.heightIn(max = 280.dp)
+                            } else {
+                                Modifier.fillMaxWidth()
+                            }
+                        )
+                        .aspectRatio(videoAspect, matchHeightConstraintsFirst = isVerticalVideo)
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(StudioSurfaceHighlight)
+                        .clickable(onClick = onPlay),
                     contentAlignment = Alignment.Center
                 ) {
-                    Icon(
-                        imageVector = Icons.Default.PlayArrow,
-                        contentDescription = "Reproduzir vídeo",
-                        tint = Color.White,
-                        modifier = Modifier.size(28.dp)
-                    )
-                }
+                    if (thumbnail != null) {
+                        Image(
+                            bitmap = thumbnail.asImageBitmap(),
+                            contentDescription = item.displayName,
+                            contentScale = ContentScale.Fit,
+                            modifier = Modifier.fillMaxSize()
+                        )
+                    } else {
+                        Icon(
+                            imageVector = Icons.Default.VideoLibrary,
+                            contentDescription = null,
+                            tint = StudioTextMuted,
+                            modifier = Modifier.size(36.dp)
+                        )
+                    }
 
-                if (item.width > 0 && item.height > 0) {
-                    Text(
-                        text = "${item.width}×${item.height} • 16:9",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = TelemetryCyan,
+                    Box(
                         modifier = Modifier
-                            .align(Alignment.TopStart)
+                            .size(48.dp)
+                            .clip(CircleShape)
+                            .background(Color.Black.copy(alpha = 0.65f))
+                            .border(1.5.dp, Color.White.copy(alpha = 0.8f), CircleShape),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.PlayArrow,
+                            contentDescription = "Reproduzir vídeo",
+                            tint = Color.White,
+                            modifier = Modifier.size(28.dp)
+                        )
+                    }
+
+                    if (item.width > 0 && item.height > 0) {
+                        val ratioTag = if (isVerticalVideo) "9:16" else "16:9"
+                        Text(
+                            text = "${item.width}×${item.height} • $ratioTag",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = TelemetryCyan,
+                            modifier = Modifier
+                                .align(Alignment.TopStart)
+                                .padding(8.dp)
+                                .clip(RoundedCornerShape(6.dp))
+                                .background(Color.Black.copy(alpha = 0.7f))
+                                .padding(horizontal = 8.dp, vertical = 4.dp)
+                        )
+                    }
+
+                    Text(
+                        text = formatChronometer(item.durationMs),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = StudioTextPrimary,
+                        modifier = Modifier
+                            .align(Alignment.BottomEnd)
                             .padding(8.dp)
                             .clip(RoundedCornerShape(6.dp))
                             .background(Color.Black.copy(alpha = 0.7f))
                             .padding(horizontal = 8.dp, vertical = 4.dp)
                     )
                 }
-
-                Text(
-                    text = formatChronometer(item.durationMs),
-                    style = MaterialTheme.typography.labelSmall,
-                    color = StudioTextPrimary,
-                    modifier = Modifier
-                        .align(Alignment.BottomEnd)
-                        .padding(8.dp)
-                        .clip(RoundedCornerShape(6.dp))
-                        .background(Color.Black.copy(alpha = 0.7f))
-                        .padding(horizontal = 8.dp, vertical = 4.dp)
-                )
             }
 
             Spacer(modifier = Modifier.height(10.dp))
@@ -448,29 +467,46 @@ private fun VideoPlayerDialog(
                     }
                 }
 
+                val isVerticalVideo = item.height > item.width && item.width > 0
+                val videoAspect = if (item.width > 0 && item.height > 0) {
+                    (item.width.toFloat() / item.height.toFloat()).coerceIn(0.45f, 2.2f)
+                } else {
+                    16f / 9f
+                }
                 Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .aspectRatio(16f / 9f)
-                        .clip(RoundedCornerShape(10.dp))
-                        .background(Color.Black),
+                    modifier = Modifier.fillMaxWidth(),
                     contentAlignment = Alignment.Center
                 ) {
-                    AndroidView(
-                        factory = { ctx ->
-                            VideoView(ctx).apply {
-                                val controller = MediaController(ctx)
-                                controller.setAnchorView(this)
-                                setMediaController(controller)
-                                setVideoURI(item.uri)
-                                setOnPreparedListener { mp ->
-                                    mp.isLooping = false
-                                    start()
+                    Box(
+                        modifier = Modifier
+                            .then(
+                                if (isVerticalVideo) {
+                                    Modifier.heightIn(max = 460.dp)
+                                } else {
+                                    Modifier.fillMaxWidth()
                                 }
-                            }
-                        },
-                        modifier = Modifier.fillMaxSize()
-                    )
+                            )
+                            .aspectRatio(videoAspect, matchHeightConstraintsFirst = isVerticalVideo)
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(Color.Black),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        AndroidView(
+                            factory = { ctx ->
+                                VideoView(ctx).apply {
+                                    val controller = MediaController(ctx)
+                                    controller.setAnchorView(this)
+                                    setMediaController(controller)
+                                    setVideoURI(item.uri)
+                                    setOnPreparedListener { mp ->
+                                        mp.isLooping = false
+                                        start()
+                                    }
+                                }
+                            },
+                            modifier = Modifier.fillMaxSize()
+                        )
+                    }
                 }
             }
         }

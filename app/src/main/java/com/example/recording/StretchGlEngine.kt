@@ -39,6 +39,7 @@ class StretchGlEngine {
     private var eglConfig: EGLConfig? = null
     private var dummySurface: EGLSurface = EGL14.EGL_NO_SURFACE
     private var previewEglSurface: EGLSurface = EGL14.EGL_NO_SURFACE
+    private var currentPreviewSurfaceTexture: SurfaceTexture? = null
     private var encoderEglSurface: EGLSurface = EGL14.EGL_NO_SURFACE
 
     private var previewWidth = 1280
@@ -174,6 +175,7 @@ class StretchGlEngine {
     fun setCameraTransform(rotationDegrees: Int, isMirroring: Boolean) {
         cameraRotationDegrees = rotationDegrees
         cameraMirroring = isMirroring
+        glHandler?.post { renderPreviewOnly() }
     }
 
     fun configureScreenInputSize(width: Int, height: Int) {
@@ -186,6 +188,7 @@ class StretchGlEngine {
     fun attachPreviewSurface(surfaceTexture: SurfaceTexture?, width: Int, height: Int) {
         glHandler?.post {
             destroyPreviewEglSurface()
+            currentPreviewSurfaceTexture = surfaceTexture
             if (surfaceTexture != null && eglDisplay != EGL14.EGL_NO_DISPLAY && eglConfig != null) {
                 previewWidth = width.coerceAtLeast(16)
                 previewHeight = height.coerceAtLeast(16)
@@ -204,14 +207,20 @@ class StretchGlEngine {
      */
     fun detachPreviewSurface(surfaceTextureToRelease: SurfaceTexture?) {
         glHandler?.post {
-            destroyPreviewEglSurface()
+            if (surfaceTextureToRelease == null || surfaceTextureToRelease === currentPreviewSurfaceTexture) {
+                destroyPreviewEglSurface()
+                currentPreviewSurfaceTexture = null
+            }
             runCatching { surfaceTextureToRelease?.release() }
         }
     }
 
     fun updatePreviewSize(width: Int, height: Int) {
-        previewWidth = width.coerceAtLeast(16)
-        previewHeight = height.coerceAtLeast(16)
+        glHandler?.post {
+            previewWidth = width.coerceAtLeast(16)
+            previewHeight = height.coerceAtLeast(16)
+            renderPreviewOnly()
+        }
     }
 
     fun startEncoderSurface(encoderInputSurface: Surface, width: Int, height: Int, fps: Int) {
@@ -582,13 +591,13 @@ class StretchGlEngine {
         val pxH = (halfH * vpHeight).toInt()
         val border = (vpHeight / 240).coerceIn(2, 5)
 
+        val sLeft = (pxLeft - border).coerceIn(0, vpWidth)
+        val sBottom = (pxBottom - border).coerceIn(0, vpHeight)
+        val sWidth = (pxW + border * 2).coerceIn(0, vpWidth - sLeft)
+        val sHeight = (pxH + border * 2).coerceIn(0, vpHeight - sBottom)
+
         GLES20.glEnable(GLES20.GL_SCISSOR_TEST)
-        GLES20.glScissor(
-            (pxLeft - border).coerceAtLeast(0),
-            (pxBottom - border).coerceAtLeast(0),
-            pxW + border * 2,
-            pxH + border * 2
-        )
+        GLES20.glScissor(sLeft, sBottom, sWidth, sHeight)
         GLES20.glClearColor(1.0f, 0.23f, 0.305f, 1.0f)
         GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
         GLES20.glDisable(GLES20.GL_SCISSOR_TEST)

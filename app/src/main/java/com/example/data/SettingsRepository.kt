@@ -13,6 +13,7 @@ import com.example.model.CameraLens
 import com.example.model.CaptureMode
 import com.example.model.PipCorner
 import com.example.model.RecordingConfig
+import com.example.model.VideoOrientation
 import com.example.model.VideoResolutionPreset
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
@@ -24,6 +25,7 @@ class SettingsRepository(private val context: Context) {
     private object Keys {
         val CAPTURE_MODE = stringPreferencesKey("capture_mode")
         val CAMERA_LENS = stringPreferencesKey("camera_lens")
+        val ORIENTATION = stringPreferencesKey("video_orientation")
         val AUDIO_SOURCE = stringPreferencesKey("audio_source")
         val RESOLUTION = stringPreferencesKey("resolution")
         val FPS = intPreferencesKey("fps")
@@ -36,6 +38,7 @@ class SettingsRepository(private val context: Context) {
         RecordingConfig(
             captureMode = prefs[Keys.CAPTURE_MODE]?.let { enumOrDefault(it, CaptureMode.SCREEN) } ?: CaptureMode.SCREEN,
             cameraLens = prefs[Keys.CAMERA_LENS]?.let { enumOrDefault(it, CameraLens.FRONT) } ?: CameraLens.FRONT,
+            orientation = prefs[Keys.ORIENTATION]?.let { enumOrDefault(it, VideoOrientation.HORIZONTAL) } ?: VideoOrientation.HORIZONTAL,
             audioSource = prefs[Keys.AUDIO_SOURCE]?.let { enumOrDefault(it, AudioSourceOption.MICROPHONE) } ?: AudioSourceOption.MICROPHONE,
             resolution = prefs[Keys.RESOLUTION]?.let { enumOrDefault(it, VideoResolutionPreset.P1080) } ?: VideoResolutionPreset.P1080,
             fps = prefs[Keys.FPS] ?: 30,
@@ -51,6 +54,10 @@ class SettingsRepository(private val context: Context) {
 
     suspend fun updateCameraLens(lens: CameraLens) {
         context.studioDataStore.edit { it[Keys.CAMERA_LENS] = lens.name }
+    }
+
+    suspend fun updateOrientation(orientation: VideoOrientation) {
+        context.studioDataStore.edit { it[Keys.ORIENTATION] = orientation.name }
     }
 
     suspend fun updateAudioSource(source: AudioSourceOption) {

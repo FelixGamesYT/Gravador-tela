@@ -20,6 +20,7 @@ import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -57,6 +58,7 @@ import com.example.model.CaptureMode
 import com.example.model.RecorderState
 import com.example.model.RecordingConfig
 import com.example.model.RecordingStatus
+import com.example.model.VideoOrientation
 import com.example.recording.RecordingCoordinator
 import com.example.ui.theme.BroadcastCrimson
 import com.example.ui.theme.StudioBorder
@@ -74,6 +76,7 @@ fun StretchPreviewViewport(
     recorderState: RecorderState,
     hasCameraPermission: Boolean,
     onRequestCameraPermission: () -> Unit,
+    isPipWindowMode: Boolean = false,
     modifier: Modifier = Modifier
 ) {
     val infiniteTransition = rememberInfiniteTransition(label = "previewPulse")
@@ -88,12 +91,23 @@ fun StretchPreviewViewport(
     )
 
     val isCameraActive = config.captureMode.usesCamera && hasCameraPermission
-    val showLiveGl = isCameraActive
+    val isHorizontal = config.orientation == VideoOrientation.HORIZONTAL
+    val previewAspect = if (isHorizontal) 16f / 9f else 9f / 16f
 
-    Box(
-        modifier = modifier
-            .fillMaxWidth()
-            .aspectRatio(16f / 9f)
+    val containerModifier = if (isPipWindowMode) {
+        modifier
+            .fillMaxSize()
+            .background(Color.Black)
+    } else {
+        modifier
+            .then(
+                if (isHorizontal) {
+                    Modifier.fillMaxWidth()
+                } else {
+                    Modifier.heightIn(max = 320.dp)
+                }
+            )
+            .aspectRatio(previewAspect, matchHeightConstraintsFirst = !isHorizontal)
             .clip(RoundedCornerShape(16.dp))
             .background(StudioSurface)
             .border(
@@ -106,8 +120,14 @@ fun StretchPreviewViewport(
                 shape = RoundedCornerShape(16.dp)
             )
             .testTag("preview_16_9_viewport")
+    }
+
+    Box(
+        modifier = containerModifier,
+        contentAlignment = Alignment.Center
     ) {
-        if (showLiveGl) {
+        if (isCameraActive) {
+            val attachedSurfaceRef = remember { arrayOfNulls<SurfaceTexture>(1) }
             val surfaceListener = remember(coordinator) {
                 object : TextureView.SurfaceTextureListener {
                     override fun onSurfaceTextureAvailable(
@@ -115,6 +135,7 @@ fun StretchPreviewViewport(
                         width: Int,
                         height: Int
                     ) {
+                        attachedSurfaceRef[0] = surface
                         coordinator.onPreviewAttached(surface, width, height)
                     }
 
@@ -127,6 +148,9 @@ fun StretchPreviewViewport(
                     }
 
                     override fun onSurfaceTextureDestroyed(surface: SurfaceTexture): Boolean {
+                        if (attachedSurfaceRef[0] === surface) {
+                            attachedSurfaceRef[0] = null
+                        }
                         coordinator.onPreviewDetached(surface)
                         return false
                     }
@@ -137,7 +161,11 @@ fun StretchPreviewViewport(
 
             DisposableEffect(coordinator) {
                 onDispose {
-                    coordinator.onPreviewDetached()
+                    val staleSurface = attachedSurfaceRef[0]
+                    if (staleSurface != null) {
+                        attachedSurfaceRef[0] = null
+                        coordinator.onPreviewDetached(staleSurface)
+                    }
                 }
             }
 
@@ -163,89 +191,132 @@ fun StretchPreviewViewport(
             )
         }
 
-        // Top-left live stretch & resolution telemetry HUD
-        Row(
-            modifier = Modifier
-                .align(Alignment.TopStart)
-                .padding(10.dp)
-                .clip(RoundedCornerShape(8.dp))
-                .background(Color.Black.copy(alpha = 0.65f))
-                .padding(horizontal = 8.dp, vertical = 4.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(6.dp)
-        ) {
-            Icon(
-                imageVector = Icons.Default.AspectRatio,
-                contentDescription = null,
-                tint = TelemetryCyan,
-                modifier = Modifier.size(14.dp)
-            )
-            Text(
-                text = "16:9 REAL • ${config.resolution.shortTag} • ${config.fps} FPS",
-                style = MaterialTheme.typography.labelSmall,
-                color = StudioTextPrimary
-            )
-        }
+        if (!isPipWindowMode) {
+            if (isHorizontal) {
+                Row(
+                    modifier = Modifier
+                        .align(Alignment.TopStart)
+                        .padding(10.dp)
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(Color.Black.copy(alpha = 0.65f))
+                        .padding(horizontal = 8.dp, vertical = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.AspectRatio,
+                        contentDescription = null,
+                        tint = TelemetryCyan,
+                        modifier = Modifier.size(14.dp)
+                    )
+                    Text(
+                        text = "${config.orientation.ratioText} • ${config.outputTag()} • ${config.fps} FPS",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = StudioTextPrimary
+                    )
+                }
 
-        // Top-right active mode / status indicator
-        Row(
-            modifier = Modifier
-                .align(Alignment.TopEnd)
-                .padding(10.dp)
-                .clip(RoundedCornerShape(8.dp))
-                .background(Color.Black.copy(alpha = 0.65f))
-                .padding(horizontal = 8.dp, vertical = 4.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(5.dp)
-        ) {
-            if (recorderState.status == RecordingStatus.RECORDING) {
+                Row(
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .padding(10.dp)
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(Color.Black.copy(alpha = 0.65f))
+                        .padding(horizontal = 8.dp, vertical = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(5.dp)
+                ) {
+                    if (recorderState.status == RecordingStatus.RECORDING) {
+                        Box(
+                            modifier = Modifier
+                                .size(8.dp)
+                                .clip(CircleShape)
+                                .background(BroadcastCrimson.copy(alpha = pulseAlpha))
+                        )
+                    }
+                    Text(
+                        text = when (config.captureMode) {
+                            CaptureMode.SCREEN -> "TELA"
+                            CaptureMode.CAMERA -> "CÂMERA ${config.cameraLens.label.uppercase()}"
+                            CaptureMode.SCREEN_AND_CAMERA -> "TELA + CÂMERA"
+                        },
+                        style = MaterialTheme.typography.labelSmall,
+                        color = if (recorderState.status == RecordingStatus.RECORDING) BroadcastCrimson else StudioTextSecondary
+                    )
+                }
+            } else {
+                Row(
+                    modifier = Modifier
+                        .align(Alignment.TopCenter)
+                        .padding(8.dp)
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(Color.Black.copy(alpha = 0.65f))
+                        .padding(horizontal = 8.dp, vertical = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(5.dp)
+                ) {
+                    if (recorderState.status == RecordingStatus.RECORDING) {
+                        Box(
+                            modifier = Modifier
+                                .size(8.dp)
+                                .clip(CircleShape)
+                                .background(BroadcastCrimson.copy(alpha = pulseAlpha))
+                        )
+                    }
+                    Icon(
+                        imageVector = Icons.Default.AspectRatio,
+                        contentDescription = null,
+                        tint = TelemetryCyan,
+                        modifier = Modifier.size(13.dp)
+                    )
+                    Text(
+                        text = "${config.orientation.ratioText} • ${config.outputTag()}",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = StudioTextPrimary
+                    )
+                }
+            }
+
+            val (srcW, srcH) = when (config.captureMode) {
+                CaptureMode.CAMERA -> recorderState.cameraSourceWidth to recorderState.cameraSourceHeight
+                else -> recorderState.sourceWidth to recorderState.sourceHeight
+            }
+            if (srcW > 0 && srcH > 0) {
+                val srcAspect = srcW.toFloat() / srcH.toFloat()
+                val targetAspect = if (isHorizontal) 16f / 9f else 9f / 16f
+                val stretch = targetAspect / srcAspect
+                val stretchLabel = if (kotlin.math.abs(stretch - 1f) < 0.06f) {
+                    String.format(
+                        Locale.US,
+                        "%d×%d → %s (1:1)",
+                        srcW,
+                        srcH,
+                        config.orientation.ratioText
+                    )
+                } else {
+                    String.format(
+                        Locale.US,
+                        "%d×%d → %s (%.2f×)",
+                        srcW,
+                        srcH,
+                        config.orientation.ratioText,
+                        stretch
+                    )
+                }
                 Box(
                     modifier = Modifier
-                        .size(8.dp)
-                        .clip(CircleShape)
-                        .background(BroadcastCrimson.copy(alpha = pulseAlpha))
-                )
-            }
-            Text(
-                text = when (config.captureMode) {
-                    CaptureMode.SCREEN -> "TELA ESTICADA"
-                    CaptureMode.CAMERA -> "CÂMERA ${config.cameraLens.label.uppercase()}"
-                    CaptureMode.SCREEN_AND_CAMERA -> "TELA + CÂMERA PiP"
-                },
-                style = MaterialTheme.typography.labelSmall,
-                color = if (recorderState.status == RecordingStatus.RECORDING) BroadcastCrimson else StudioTextSecondary
-            )
-        }
-
-        // Bottom-left source stretch ratio badge
-        val (srcW, srcH) = when (config.captureMode) {
-            CaptureMode.CAMERA -> recorderState.cameraSourceWidth to recorderState.cameraSourceHeight
-            else -> recorderState.sourceWidth to recorderState.sourceHeight
-        }
-        if (srcW > 0 && srcH > 0) {
-            val srcAspect = srcW.toFloat() / srcH.toFloat()
-            val targetAspect = 16f / 9f
-            val hStretch = targetAspect / srcAspect
-            val stretchLabel = String.format(
-                Locale.US,
-                "ORIGEM %d×%d → 16:9 (%.2f× H)",
-                srcW,
-                srcH,
-                hStretch
-            )
-            Box(
-                modifier = Modifier
-                    .align(Alignment.BottomStart)
-                    .padding(10.dp)
-                    .clip(RoundedCornerShape(6.dp))
-                    .background(Color.Black.copy(alpha = 0.65f))
-                    .padding(horizontal = 8.dp, vertical = 4.dp)
-            ) {
-                Text(
-                    text = stretchLabel,
-                    style = MaterialTheme.typography.labelSmall,
-                    color = TelemetryCyan
-                )
+                        .align(Alignment.BottomStart)
+                        .padding(8.dp)
+                        .clip(RoundedCornerShape(6.dp))
+                        .background(Color.Black.copy(alpha = 0.65f))
+                        .padding(horizontal = 8.dp, vertical = 4.dp)
+                ) {
+                    Text(
+                        text = stretchLabel,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = TelemetryCyan
+                    )
+                }
             }
         }
     }
@@ -272,7 +343,6 @@ private fun ScreenModeMonitorCanvas(
             val w = size.width
             val h = size.height
 
-            // Subtle broadcast grid
             val stepX = w / 6f
             val stepY = h / 4f
             for (i in 1..5) {
@@ -292,8 +362,7 @@ private fun ScreenModeMonitorCanvas(
                 )
             }
 
-            // Inner dashed portrait phone outline being stretched to outer 16:9 edges
-            val innerW = h * 0.45f
+            val innerW = (w * 0.42f).coerceAtMost(h * 0.45f)
             val innerH = h * 0.72f
             val innerLeft = (w - innerW) / 2f
             val innerTop = (h - innerH) / 2f
@@ -308,7 +377,6 @@ private fun ScreenModeMonitorCanvas(
                 )
             )
 
-            // Outer 16:9 full stretch outline
             drawRoundRect(
                 color = BroadcastCrimson.copy(alpha = 0.55f),
                 topLeft = Offset(12f, 12f),
@@ -316,26 +384,11 @@ private fun ScreenModeMonitorCanvas(
                 cornerRadius = CornerRadius(14f, 14f),
                 style = Stroke(width = 2.5f)
             )
-
-            // Stretch arrows left and right
-            val midY = h / 2f
-            drawLine(
-                color = TelemetryCyan,
-                start = Offset(innerLeft - 10f, midY),
-                end = Offset(28f, midY),
-                strokeWidth = 3f
-            )
-            drawLine(
-                color = TelemetryCyan,
-                start = Offset(innerLeft + innerW + 10f, midY),
-                end = Offset(w - 28f, midY),
-                strokeWidth = 3f
-            )
         }
 
         Column(
             horizontalAlignment = Alignment.CenterHorizontally,
-            modifier = Modifier.padding(horizontal = 24.dp)
+            modifier = Modifier.padding(horizontal = 16.dp)
         ) {
             Icon(
                 imageVector = Icons.Default.ScreenShare,
@@ -346,9 +399,9 @@ private fun ScreenModeMonitorCanvas(
             Spacer(modifier = Modifier.height(6.dp))
             Text(
                 text = if (recorderState.status == RecordingStatus.RECORDING) {
-                    "Capturando Tela em 16:9"
+                    "Capturando Tela (${config.orientation.label})"
                 } else {
-                    "Modo Tela • Deformação 16:9 Ativa"
+                    "Modo Tela • ${config.orientation.label} ${config.orientation.ratioText}"
                 },
                 style = MaterialTheme.typography.titleSmall,
                 color = StudioTextPrimary,
@@ -357,7 +410,7 @@ private fun ScreenModeMonitorCanvas(
             )
             Spacer(modifier = Modifier.height(2.dp))
             Text(
-                text = "${srcW}×${srcH} esticado para ${config.resolution.shortTag} sem barras pretas",
+                text = "${srcW}×${srcH} esticado para ${config.outputTag()} sem barras pretas",
                 style = MaterialTheme.typography.bodyMedium,
                 color = StudioTextSecondary,
                 textAlign = TextAlign.Center
@@ -393,7 +446,7 @@ private fun CameraPermissionOverlay(
         )
         Spacer(modifier = Modifier.height(4.dp))
         Text(
-            text = "Autorize o uso da câmera para visualizar e gravar em 16:9 esticado.",
+            text = "Autorize o uso da câmera para visualizar e gravar.",
             style = MaterialTheme.typography.bodyMedium,
             color = StudioTextSecondary,
             textAlign = TextAlign.Center

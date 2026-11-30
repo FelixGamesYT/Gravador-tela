@@ -13,6 +13,11 @@ enum class CameraLens(val label: String) {
     BACK("Traseira")
 }
 
+enum class VideoOrientation(val label: String, val ratioText: String) {
+    HORIZONTAL("Horizontal", "16:9"),
+    VERTICAL("Vertical", "9:16")
+}
+
 enum class AudioSourceOption(
     val label: String,
     val shortLabel: String,
@@ -67,6 +72,7 @@ enum class RecordingStatus {
 data class RecordingConfig(
     val captureMode: CaptureMode = CaptureMode.SCREEN,
     val cameraLens: CameraLens = CameraLens.FRONT,
+    val orientation: VideoOrientation = VideoOrientation.HORIZONTAL,
     val audioSource: AudioSourceOption = AudioSourceOption.MICROPHONE,
     val resolution: VideoResolutionPreset = VideoResolutionPreset.P1080,
     val fps: Int = 30,
@@ -74,6 +80,14 @@ data class RecordingConfig(
     val pipCorner: PipCorner = PipCorner.BOTTOM_RIGHT,
     val pipSizePercent: Int = 28
 ) {
+    fun outputWidth(): Int =
+        if (orientation == VideoOrientation.HORIZONTAL) resolution.width else resolution.height
+
+    fun outputHeight(): Int =
+        if (orientation == VideoOrientation.HORIZONTAL) resolution.height else resolution.width
+
+    fun outputTag(): String = "${outputWidth()}×${outputHeight()}"
+
     fun effectiveBitrateBps(): Int {
         val mbps = bitratePreset.mbps ?: run {
             val base = resolution.defaultBitrateMbps

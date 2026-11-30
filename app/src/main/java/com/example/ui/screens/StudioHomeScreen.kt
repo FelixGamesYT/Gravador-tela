@@ -1,5 +1,6 @@
 package com.example.ui.screens
 
+import android.os.Build
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
@@ -7,6 +8,7 @@ import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -28,6 +30,8 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Cameraswitch
+import androidx.compose.material.icons.filled.CropLandscape
+import androidx.compose.material.icons.filled.CropPortrait
 import androidx.compose.material.icons.filled.FiberManualRecord
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.MicOff
@@ -39,6 +43,7 @@ import androidx.compose.material.icons.filled.ScreenShare
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.filled.Videocam
+import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material.icons.filled.VolumeUp
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -71,6 +76,7 @@ import com.example.model.HardwareCapabilities
 import com.example.model.RecorderState
 import com.example.model.RecordingConfig
 import com.example.model.RecordingStatus
+import com.example.model.VideoOrientation
 import com.example.recording.RecordingCoordinator
 import com.example.ui.components.StretchPreviewViewport
 import com.example.ui.theme.BroadcastCrimson
@@ -100,8 +106,10 @@ fun StudioHomeScreen(
     hasCameraPermission: Boolean,
     recordingsCount: Int,
     onSelectMode: (CaptureMode) -> Unit,
+    onSelectOrientation: (VideoOrientation) -> Unit,
     onToggleCameraLens: () -> Unit,
     onCycleAudioSource: () -> Unit,
+    onEnterCameraPipWindow: () -> Unit,
     onStartRecording: () -> Unit,
     onPauseOrResume: () -> Unit,
     onStopRecording: () -> Unit,
@@ -127,9 +135,8 @@ fun StudioHomeScreen(
     ) {
         Column(
             modifier = Modifier.widthIn(max = 680.dp),
-            verticalArrangement = Arrangement.spacedBy(14.dp)
+            verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
-            // 1. Studio Header Bar
             StudioTopHeader(
                 status = recorderState.status,
                 recordingsCount = recordingsCount,
@@ -137,16 +144,19 @@ fun StudioHomeScreen(
                 onNavigateSettings = onNavigateSettings
             )
 
-            // 2. Live 16:9 Stretched Preview Stage
-            StretchPreviewViewport(
-                coordinator = coordinator,
-                config = config,
-                recorderState = recorderState,
-                hasCameraPermission = hasCameraPermission,
-                onRequestCameraPermission = onRequestCameraPermission
-            )
+            Box(
+                modifier = Modifier.fillMaxWidth(),
+                contentAlignment = Alignment.Center
+            ) {
+                StretchPreviewViewport(
+                    coordinator = coordinator,
+                    config = config,
+                    recorderState = recorderState,
+                    hasCameraPermission = hasCameraPermission,
+                    onRequestCameraPermission = onRequestCameraPermission
+                )
+            }
 
-            // 3. Error / Status Banner
             AnimatedVisibility(
                 visible = recorderState.errorMessage != null || recorderState.statusNote != null
             ) {
@@ -155,7 +165,7 @@ fun StudioHomeScreen(
                 Surface(
                     shape = RoundedCornerShape(12.dp),
                     color = if (isError) BroadcastCrimsonContainer else TelemetryCyanContainer,
-                    border = androidx.compose.foundation.BorderStroke(
+                    border = BorderStroke(
                         1.dp,
                         if (isError) BroadcastCrimson.copy(alpha = 0.5f) else TelemetryCyan.copy(alpha = 0.4f)
                     ),
@@ -172,7 +182,6 @@ fun StudioHomeScreen(
                 }
             }
 
-            // 4. Chronometer & Audio VU Telemetry Deck
             ChronometerDeck(
                 status = recorderState.status,
                 elapsedMs = recorderState.elapsedMs,
@@ -180,7 +189,6 @@ fun StudioHomeScreen(
                 audioOption = config.audioSource
             )
 
-            // 5. Capture Mode Deck (Tela | Câmera | Tela + Câmera)
             CaptureModeSelector(
                 selectedMode = config.captureMode,
                 enabled = isIdle,
@@ -188,7 +196,12 @@ fun StudioHomeScreen(
                 onSelectMode = onSelectMode
             )
 
-            // 6. Camera Lens Switch + Audio Source Quick Controls
+            OrientationSelector(
+                selectedOrientation = config.orientation,
+                enabled = isIdle,
+                onSelectOrientation = onSelectOrientation
+            )
+
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(10.dp)
@@ -208,7 +221,7 @@ fun StudioHomeScreen(
                     ),
                     modifier = Modifier
                         .weight(1f)
-                        .height(52.dp)
+                        .height(50.dp)
                         .testTag("switch_camera_button")
                 ) {
                     Icon(
@@ -238,7 +251,7 @@ fun StudioHomeScreen(
                     ),
                     modifier = Modifier
                         .weight(1f)
-                        .height(52.dp)
+                        .height(50.dp)
                         .testTag("audio_cycle_button")
                 ) {
                     Icon(
@@ -261,12 +274,38 @@ fun StudioHomeScreen(
                 }
             }
 
-            // 7. Primary Broadcast Transport Bar (Record / Pause / Resume / Stop)
+            if (config.captureMode.usesCamera && hasCameraPermission && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                FilledTonalButton(
+                    onClick = onEnterCameraPipWindow,
+                    shape = RoundedCornerShape(12.dp),
+                    colors = ButtonDefaults.filledTonalButtonColors(
+                        containerColor = TelemetryCyanContainer,
+                        contentColor = TelemetryCyan
+                    ),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(48.dp)
+                        .testTag("camera_pip_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Visibility,
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text(
+                        text = "Ver Você na Câmera (Mini Janela Flutuante)",
+                        style = MaterialTheme.typography.labelLarge
+                    )
+                }
+            }
+
             TransportControlsBar(
                 isIdle = isIdle,
                 isRecording = isRecording,
                 isPaused = isPaused,
                 isStopping = isStopping,
+                orientationLabel = config.orientation.ratioText,
                 onStartRecording = onStartRecording,
                 onPauseOrResume = onPauseOrResume,
                 onStopRecording = onStopRecording
@@ -308,7 +347,6 @@ private fun StudioTopHeader(
                 color = StudioTextPrimary
             )
 
-            // Recording indicator badge
             val (bg, fg, label) = when (status) {
                 RecordingStatus.IDLE -> Triple(StudioEmeraldContainer, StudioEmerald, "PRONTO")
                 RecordingStatus.RECORDING -> Triple(BroadcastCrimsonContainer, BroadcastCrimson, "REC")
@@ -381,7 +419,7 @@ private fun ChronometerDeck(
     Surface(
         shape = RoundedCornerShape(14.dp),
         color = StudioSurface,
-        border = androidx.compose.foundation.BorderStroke(1.dp, StudioBorder),
+        border = BorderStroke(1.dp, StudioBorder),
         modifier = Modifier.fillMaxWidth()
     ) {
         Row(
@@ -488,6 +526,49 @@ private fun CaptureModeSelector(
 }
 
 @Composable
+private fun OrientationSelector(
+    selectedOrientation: VideoOrientation,
+    enabled: Boolean,
+    onSelectOrientation: (VideoOrientation) -> Unit
+) {
+    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        Text(
+            text = "ORIENTAÇÃO DO VÍDEO",
+            style = MaterialTheme.typography.labelSmall,
+            color = StudioTextMuted
+        )
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(14.dp))
+                .background(StudioSurface)
+                .border(1.dp, StudioBorder, RoundedCornerShape(14.dp))
+                .padding(4.dp),
+            horizontalArrangement = Arrangement.spacedBy(4.dp)
+        ) {
+            ModeTabButton(
+                label = "Horizontal 16:9",
+                icon = Icons.Default.CropLandscape,
+                selected = selectedOrientation == VideoOrientation.HORIZONTAL,
+                enabled = enabled,
+                testTag = "orientation_horizontal_button",
+                onClick = { onSelectOrientation(VideoOrientation.HORIZONTAL) },
+                modifier = Modifier.weight(1f)
+            )
+            ModeTabButton(
+                label = "Vertical 9:16",
+                icon = Icons.Default.CropPortrait,
+                selected = selectedOrientation == VideoOrientation.VERTICAL,
+                enabled = enabled,
+                testTag = "orientation_vertical_button",
+                onClick = { onSelectOrientation(VideoOrientation.VERTICAL) },
+                modifier = Modifier.weight(1f)
+            )
+        }
+    }
+}
+
+@Composable
 private fun ModeTabButton(
     label: String,
     icon: ImageVector,
@@ -542,6 +623,7 @@ private fun TransportControlsBar(
     isRecording: Boolean,
     isPaused: Boolean,
     isStopping: Boolean,
+    orientationLabel: String,
     onStartRecording: () -> Unit,
     onPauseOrResume: () -> Unit,
     onStopRecording: () -> Unit
@@ -572,7 +654,7 @@ private fun TransportControlsBar(
                     modifier = Modifier.size(22.dp)
                 )
                 Text(
-                    text = "INICIAR GRAVAÇÃO 16:9",
+                    text = "INICIAR GRAVAÇÃO $orientationLabel",
                     style = MaterialTheme.typography.labelLarge,
                     color = Color.White,
                     fontWeight = FontWeight.Bold
