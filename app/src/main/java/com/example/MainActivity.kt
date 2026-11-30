@@ -2,6 +2,8 @@ package com.example
 
 import android.Manifest
 import android.app.Activity
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -27,16 +29,17 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.BugReport
 import androidx.compose.material.icons.filled.PhotoLibrary
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Videocam
+import androidx.compose.material.icons.outlined.BugReport
 import androidx.compose.material.icons.outlined.PhotoLibrary
 import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material.icons.outlined.Videocam
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Icon
-import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.NavigationBarItemDefaults
@@ -56,7 +59,6 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
@@ -69,11 +71,12 @@ import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
 import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
+import com.example.logging.AppLogger
 import com.example.model.CaptureMode
 import com.example.ui.screens.GalleryScreen
+import com.example.ui.screens.LogsScreen
 import com.example.ui.screens.SettingsScreen
 import com.example.ui.screens.StudioHomeScreen
-import com.example.ui.theme.BroadcastCrimson
 import com.example.ui.theme.StretchCastTheme
 import com.example.ui.theme.StudioBg
 import com.example.ui.theme.StudioSurface
@@ -88,6 +91,7 @@ import kotlinx.coroutines.launch
 const val ROUTE_STUDIO = "studio"
 const val ROUTE_GALLERY = "gallery"
 const val ROUTE_SETTINGS = "settings"
+const val ROUTE_LOGS = "logs"
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -115,9 +119,11 @@ fun StretchCastApp(
 
     val config by viewModel.config.collectAsStateWithLifecycle()
     val recorderState by viewModel.recorderState.collectAsStateWithLifecycle()
+    val hardwareCapabilities by viewModel.hardwareCapabilities.collectAsStateWithLifecycle()
     val recordings by viewModel.recordings.collectAsStateWithLifecycle()
     val thumbnails by viewModel.thumbnails.collectAsStateWithLifecycle()
     val isGalleryLoading by viewModel.isGalleryLoading.collectAsStateWithLifecycle()
+    val logs by viewModel.logs.collectAsStateWithLifecycle()
 
     val snackbarHostState = remember { SnackbarHostState() }
     val scope = rememberCoroutineScope()
@@ -132,8 +138,10 @@ fun StretchCastApp(
         contract = ActivityResultContracts.StartActivityForResult()
     ) { result ->
         if (result.resultCode == Activity.RESULT_OK && result.data != null) {
+            AppLogger.i("MainActivity", "Permissão MediaProjection concedida pelo usuário.")
             viewModel.startRecordingWithProjection(result.resultCode, result.data!!)
         } else {
+            AppLogger.w("MainActivity", "Captura de tela cancelada no diálogo do sistema.")
             scope.launch {
                 snackbarHostState.showSnackbar("Captura de tela cancelada pelo usuário.")
             }
@@ -161,21 +169,24 @@ fun StretchCastApp(
         pendingRecordAfterPermissions = false
 
         if (shouldStart) {
-            val missingCritical = buildRequiredPermissions(config.captureMode, config.audioSource.usesMic || config.audioSource.usesInternal)
-                .filter { perm ->
-                    perm != Manifest.permission.POST_NOTIFICATIONS && !hasPermission(context, perm)
-                }
+            val missingCritical = buildRequiredPermissions(
+                config.captureMode,
+                config.audioSource.usesMic || config.audioSource.usesInternal
+            ).filter { perm ->
+                perm != Manifest.permission.POST_NOTIFICATIONS && !hasPermission(context, perm)
+            }
             if (missingCritical.isEmpty()) {
                 launchScreenCaptureOrCamera()
             } else {
+                AppLogger.w("Permissions", "Permissões críticas negadas: $missingCritical")
                 permissionDialogMessage = "As permissões de Câmera e/ou Áudio são necessárias para gravar neste modo."
             }
         } else if (grants[Manifest.permission.CAMERA] == false) {
+            AppLogger.w("Permissions", "Permissão CAMERA negada.")
             permissionDialogMessage = "Autorize o acesso à Câmera nas configurações para usar o modo Câmera ou Tela + Câmera."
         }
     }
 
-    // Request camera permission automatically when switching to a camera mode
     LaunchedEffect(config.captureMode) {
         if (config.captureMode.usesCamera) {
             hasCameraPermission = hasPermission(context, Manifest.permission.CAMERA)
@@ -258,7 +269,7 @@ fun StretchCastApp(
                             coordinator = viewModel.coordinator,
                             config = config,
                             recorderState = recorderState,
-                            capabilities = viewModel.hardwareCapabilities,
+                            capabilities = hardwareCapabilities,
                             hasCameraPermission = hasCameraPermission,
                             recordingsCount = recordings.size,
                             onSelectMode = { viewModel.setCaptureMode(it) },
@@ -298,13 +309,48 @@ fun StretchCastApp(
                         SettingsScreen(
                             config = config,
                             status = recorderState.status,
-                            capabilities = viewModel.hardwareCapabilities,
+                            capabilities = hardwareCapabilities,
                             onSelectResolution = { viewModel.setResolution(it) },
                             onSelectFps = { viewModel.setFps(it) },
                             onSelectBitrate = { viewModel.setBitrate(it) },
                             onSelectAudioSource = { viewModel.setAudioSource(it) },
                             onSelectPipCorner = { viewModel.setPipCorner(it) },
                             onSelectPipSizePercent = { viewModel.setPipSizePercent(it) }
+                        )
+                    }
+
+                    composable(ROUTE_LOGS) {
+                        LogsScreen(
+                            logs = logs,
+                            capabilities = hardwareCapabilities,
+                            onGenerateSnapshot = {
+                                viewModel.runDiagnosticSnapshot()
+                                scope.launch {
+                                    snackbarHostState.showSnackbar("Diagnóstico de hardware e estado gerado no log.")
+                                }
+                            },
+                            onExportShareLog = {
+                                val intent = viewModel.buildLogShareIntent()
+                                if (intent != null) {
+                                    context.startActivity(
+                                        Intent.createChooser(intent, "Exportar relatório de diagnóstico (.txt)")
+                                    )
+                                } else {
+                                    scope.launch {
+                                        snackbarHostState.showSnackbar("Não foi possível gerar o arquivo de log.")
+                                    }
+                                }
+                            },
+                            onCopyLogs = {
+                                val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                                cm.setPrimaryClip(ClipData.newPlainText("StretchCast Logs", viewModel.buildLogClipboardText()))
+                                scope.launch {
+                                    snackbarHostState.showSnackbar("Logs copiados para a área de transferência.")
+                                }
+                            },
+                            onClearLogs = {
+                                viewModel.clearLogs()
+                            }
                         )
                     }
                 }
@@ -399,6 +445,19 @@ private fun StudioBottomBar(
             colors = itemColors,
             modifier = Modifier.testTag("nav_settings")
         )
+        NavigationBarItem(
+            selected = currentRoute == ROUTE_LOGS,
+            onClick = { onNavigate(ROUTE_LOGS) },
+            icon = {
+                Icon(
+                    imageVector = if (currentRoute == ROUTE_LOGS) Icons.Filled.BugReport else Icons.Outlined.BugReport,
+                    contentDescription = "Logs"
+                )
+            },
+            label = { Text("Logs") },
+            colors = itemColors,
+            modifier = Modifier.testTag("nav_logs")
+        )
     }
 }
 
@@ -455,6 +514,18 @@ private fun StudioSideRail(
                 )
             },
             label = { Text("Config.") },
+            colors = itemColors
+        )
+        NavigationRailItem(
+            selected = currentRoute == ROUTE_LOGS,
+            onClick = { onNavigate(ROUTE_LOGS) },
+            icon = {
+                Icon(
+                    imageVector = if (currentRoute == ROUTE_LOGS) Icons.Filled.BugReport else Icons.Outlined.BugReport,
+                    contentDescription = "Logs"
+                )
+            },
+            label = { Text("Logs") },
             colors = itemColors
         )
     }

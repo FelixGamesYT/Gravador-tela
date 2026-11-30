@@ -127,8 +127,8 @@ fun StretchPreviewViewport(
                     }
 
                     override fun onSurfaceTextureDestroyed(surface: SurfaceTexture): Boolean {
-                        coordinator.onPreviewDetached()
-                        return true
+                        coordinator.onPreviewDetached(surface)
+                        return false
                     }
 
                     override fun onSurfaceTextureUpdated(surface: SurfaceTexture) {}

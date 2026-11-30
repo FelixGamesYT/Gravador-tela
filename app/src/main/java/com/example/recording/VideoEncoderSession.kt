@@ -3,8 +3,8 @@ package com.example.recording
 import android.media.MediaCodec
 import android.media.MediaCodecInfo
 import android.media.MediaFormat
-import android.util.Log
 import android.view.Surface
+import com.example.logging.AppLogger
 import java.util.concurrent.atomic.AtomicBoolean
 
 class VideoEncoderSession(
@@ -39,6 +39,7 @@ class VideoEncoderSession(
         inputSurface = encoder.createInputSurface()
         encoder.start()
         codec = encoder
+        AppLogger.i(tag, "Encoder H.264 iniciado: ${width}x${height} @ ${fps}fps, ${bitrateBps / 1000}kbps")
 
         isRunning.set(true)
         drainThread = Thread({ drainLoop() }, "VideoDrainThread").apply { start() }
@@ -76,8 +77,10 @@ class VideoEncoderSession(
                 }
             }
         } catch (e: Exception) {
-            Log.e(tag, "Erro no loop de drenagem do encoder de vídeo", e)
-            onEncoderError("Falha na codificação de vídeo: ${e.localizedMessage ?: "erro de codec"}")
+            if (isRunning.get()) {
+                AppLogger.e(tag, "Erro no loop de drenagem do encoder de vídeo", e)
+                onEncoderError("Falha na codificação de vídeo: ${e.localizedMessage ?: "erro de codec"}")
+            }
         }
     }
 
@@ -86,7 +89,7 @@ class VideoEncoderSession(
         if (encoder != null && isRunning.get()) {
             runCatching { encoder.signalEndOfInputStream() }
         }
-        runCatching { drainThread?.join(2500L) }
+        runCatching { drainThread?.join(1500L) }
         isRunning.set(false)
         drainThread = null
 
@@ -95,5 +98,6 @@ class VideoEncoderSession(
         codec = null
         runCatching { inputSurface?.release() }
         inputSurface = null
+        AppLogger.i(tag, "Encoder H.264 finalizado.")
     }
 }

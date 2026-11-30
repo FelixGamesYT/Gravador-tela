@@ -11,20 +11,20 @@ import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.util.DisplayMetrics
-import android.util.Log
-import android.view.Display
 import android.view.WindowManager
 import androidx.core.content.ContextCompat
 import com.example.data.HardwareCapabilitiesInspector
 import com.example.data.OutputMediaTarget
 import com.example.data.VideoStorageRepository
+import com.example.logging.AppLogger
 import com.example.model.AudioSourceOption
-import com.example.model.CameraLens
 import com.example.model.CaptureMode
 import com.example.model.HardwareCapabilities
 import com.example.model.RecorderState
 import com.example.model.RecordingConfig
 import com.example.model.RecordingStatus
+import com.example.model.ResolutionSupport
+import com.example.model.VideoResolutionPreset
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -36,12 +36,8 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import java.util.concurrent.atomic.AtomicBoolean
 
-/**
- * Central coordinator shared between the UI ViewModel and RecordingForegroundService.
- * Manages preview rendering, camera lifecycle, MediaProjection virtual display,
- * MediaCodec H.264 + AAC encoding, and MediaMuxer MP4 output.
- */
 class RecordingCoordinator private constructor(private val appContext: Context) {
 
     private val tag = "RecordingCoordinator"
@@ -49,7 +45,21 @@ class RecordingCoordinator private constructor(private val appContext: Context) 
     private val mainHandler = Handler(Looper.getMainLooper())
 
     val storageRepository = VideoStorageRepository(appContext)
-    val hardwareCapabilities: HardwareCapabilities = HardwareCapabilitiesInspector.inspect(appContext)
+
+    private val defaultCapabilities = HardwareCapabilities(
+        encoderName = "Detectando hardware...",
+        resolutions = VideoResolutionPreset.entries.map {
+            ResolutionSupport(it, it.width <= 1920, listOf(24, 30))
+        },
+        hasFrontCamera = true,
+        hasBackCamera = true,
+        supportsInternalAudio = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q,
+        maxSupportedWidth = 1920,
+        maxSupportedHeight = 1080
+    )
+
+    private val _hardwareCapabilities = MutableStateFlow(defaultCapabilities)
+    val hardwareCapabilities: StateFlow<HardwareCapabilities> = _hardwareCapabilities.asStateFlow()
 
     private val _state = MutableStateFlow(RecorderState())
     val state: StateFlow<RecorderState> = _state.asStateFlow()
@@ -63,10 +73,12 @@ class RecordingCoordinator private constructor(private val appContext: Context) 
             _state.update { it.copy(cameraSourceWidth = w, cameraSourceHeight = h) }
         },
         onCameraError = { msg ->
+            AppLogger.e(tag, "Erro de câmera: $msg")
             _state.update { it.copy(errorMessage = msg) }
         }
     )
 
+    private val isStartingOrStopping = AtomicBoolean(false)
     private var isPreviewVisible = false
     private var currentConfig = RecordingConfig()
 
@@ -81,9 +93,25 @@ class RecordingCoordinator private constructor(private val appContext: Context) 
     private var accumulatedActiveMs: Long = 0L
     private var activeSegmentStartMs: Long = 0L
 
+    init {
+        scope.launch(Dispatchers.Default) {
+            val inspected = runCatching { HardwareCapabilitiesInspector.inspect(appContext) }
+                .onFailure { AppLogger.e(tag, "Falha ao inspecionar capacidades de hardware", it) }
+                .getOrNull()
+            if (inspected != null) {
+                _hardwareCapabilities.value = inspected
+                AppLogger.i(
+                    tag,
+                    "Hardware inspecionado: encoder=${inspected.encoderName}, max=${inspected.maxSupportedWidth}x${inspected.maxSupportedHeight}, front=${inspected.hasFrontCamera}, back=${inspected.hasBackCamera}"
+                )
+                applyConfig(currentConfig)
+            }
+        }
+    }
+
     private val projectionCallback = object : MediaProjection.Callback() {
         override fun onStop() {
-            Log.i(tag, "MediaProjection encerrada pelo sistema")
+            AppLogger.i(tag, "MediaProjection encerrada pelo sistema (onStop)")
             if (_state.value.status == RecordingStatus.RECORDING || _state.value.status == RecordingStatus.PAUSED) {
                 stopRecordingFromServiceOrSystem()
             }
@@ -92,19 +120,22 @@ class RecordingCoordinator private constructor(private val appContext: Context) 
         override fun onCapturedContentResize(width: Int, height: Int) {
             if (width > 0 && height > 0) {
                 glEngine.configureScreenInputSize(width, height)
-                virtualDisplay?.resize(width, height, getScreenDensityDpi())
+                runCatching { virtualDisplay?.resize(width, height, getScreenDensityDpi()) }
                 _state.update { it.copy(sourceWidth = width, sourceHeight = height) }
+                AppLogger.i(tag, "Resolução capturada alterada: ${width}x${height} -> mantendo saída 16:9")
             }
         }
 
         override fun onCapturedContentVisibilityChanged(isVisible: Boolean) {
+            glEngine.setAppCapturedVisible(isVisible)
             _state.update { it.copy(isAppCapturedVisible = isVisible) }
         }
     }
 
     fun applyConfig(config: RecordingConfig) {
-        val safeResolution = hardwareCapabilities.bestAvailableFallback(config.resolution)
-        val supportedFpsList = hardwareCapabilities.supportedFpsFor(safeResolution)
+        val caps = _hardwareCapabilities.value
+        val safeResolution = caps.bestAvailableFallback(config.resolution)
+        val supportedFpsList = caps.supportedFpsFor(safeResolution)
         val safeFps = if (config.fps in supportedFpsList) config.fps else (supportedFpsList.lastOrNull() ?: 30)
 
         val resolvedConfig = config.copy(resolution = safeResolution, fps = safeFps)
@@ -124,7 +155,6 @@ class RecordingCoordinator private constructor(private val appContext: Context) 
             )
         }
 
-        // Sync camera preview if idle or live switching lens during recording
         if (_state.value.status == RecordingStatus.IDLE) {
             if (isPreviewVisible && resolvedConfig.captureMode.usesCamera && hasCameraPermission()) {
                 if (!previousMode.usesCamera) {
@@ -168,9 +198,9 @@ class RecordingCoordinator private constructor(private val appContext: Context) 
         glEngine.updatePreviewSize(width, height)
     }
 
-    fun onPreviewDetached() {
+    fun onPreviewDetached(surfaceTextureToRelease: SurfaceTexture? = null) {
         isPreviewVisible = false
-        glEngine.attachPreviewSurface(null, 0, 0)
+        glEngine.detachPreviewSurface(surfaceTextureToRelease)
         if (_state.value.status == RecordingStatus.IDLE) {
             cameraController.stopCamera()
         }
@@ -195,49 +225,90 @@ class RecordingCoordinator private constructor(private val appContext: Context) 
             RecordingStatus.PAUSED -> RecordingForegroundService.ACTION_RESUME
             else -> return
         }
-        appContext.startService(Intent(appContext, RecordingForegroundService::class.java).apply {
-            this.action = action
-        })
+        runCatching {
+            appContext.startService(Intent(appContext, RecordingForegroundService::class.java).apply {
+                this.action = action
+            })
+        }.onFailure { AppLogger.e(tag, "Erro ao enviar comando $action ao serviço", it) }
     }
 
     fun requestStopRecording() {
         if (_state.value.status == RecordingStatus.IDLE || _state.value.status == RecordingStatus.STOPPING) return
-        appContext.startService(Intent(appContext, RecordingForegroundService::class.java).apply {
-            action = RecordingForegroundService.ACTION_STOP
-        })
+        runCatching {
+            appContext.startService(Intent(appContext, RecordingForegroundService::class.java).apply {
+                action = RecordingForegroundService.ACTION_STOP
+            })
+        }.onFailure { AppLogger.e(tag, "Erro ao enviar ACTION_STOP ao serviço", it) }
     }
 
     fun clearError() {
         _state.update { it.copy(errorMessage = null, statusNote = null) }
     }
 
-    internal fun startRecordingInternal(
+    /**
+     * Runs heavy recording initialization strictly off the Main Thread (Dispatchers.IO)
+     * to guarantee zero ANRs on both StretchCast and Android System UI.
+     */
+    internal fun startRecordingAsync(
         projectionResultCode: Int?,
         projectionData: Intent?,
         onStarted: () -> Unit,
         onFailed: () -> Unit
     ) {
-        if (_state.value.status != RecordingStatus.IDLE) {
+        if (_state.value.status != RecordingStatus.IDLE || !isStartingOrStopping.compareAndSet(false, true)) {
             onFailed()
             return
         }
 
+        scope.launch(Dispatchers.IO) {
+            try {
+                startRecordingWork(projectionResultCode, projectionData, onStarted, onFailed)
+            } finally {
+                isStartingOrStopping.set(false)
+            }
+        }
+    }
+
+    private fun startRecordingWork(
+        projectionResultCode: Int?,
+        projectionData: Intent?,
+        onStarted: () -> Unit,
+        onFailed: () -> Unit
+    ) {
         val config = currentConfig
         val (screenW, screenH) = getCurrentScreenMetrics()
+        AppLogger.i(
+            tag,
+            "Iniciando gravação: modo=${config.captureMode.name}, res=${config.resolution.shortTag}, fps=${config.fps}, audio=${config.audioSource.name}"
+        )
 
-        // Step 1: Obtain MediaProjection if Screen mode is enabled (must happen after startForeground)
+        if (!glEngine.ensureSurfacesReady(3000L)) {
+            val msg = "Motor OpenGL não respondeu a tempo."
+            AppLogger.e(tag, msg)
+            _state.update { it.copy(errorMessage = msg) }
+            onFailed()
+            return
+        }
+
         if (config.captureMode.usesScreen) {
             if (projectionResultCode == null || projectionData == null) {
-                _state.update { it.copy(errorMessage = "Permissão de captura de tela não concedida.") }
+                val msg = "Permissão de captura de tela não concedida."
+                AppLogger.w(tag, msg)
+                _state.update { it.copy(errorMessage = msg) }
                 onFailed()
                 return
             }
             val mpManager = appContext.getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
             val projection = runCatching {
                 mpManager.getMediaProjection(projectionResultCode, projectionData)
+            }.onFailure {
+                AppLogger.e(tag, "Exceção em getMediaProjection", it)
             }.getOrNull()
+
             if (projection == null) {
-                _state.update { it.copy(errorMessage = "Não foi possível iniciar MediaProjection.") }
+                val msg = "Não foi possível iniciar MediaProjection."
+                AppLogger.e(tag, msg)
+                _state.update { it.copy(errorMessage = msg) }
                 onFailed()
                 return
             }
@@ -245,19 +316,19 @@ class RecordingCoordinator private constructor(private val appContext: Context) 
             mediaProjection = projection
         }
 
-        // Step 2: Create output target in MediaStore / local Movies/StretchCast
         val outWidth = config.resolution.width
         val outHeight = config.resolution.height
         val target = storageRepository.createOutputTarget(outWidth, outHeight)
         if (target == null) {
             cleanupFailedStart()
-            _state.update { it.copy(errorMessage = "Não foi possível criar o arquivo MP4 de saída.") }
+            val msg = "Não foi possível criar o arquivo MP4 de saída."
+            AppLogger.e(tag, msg)
+            _state.update { it.copy(errorMessage = msg) }
             onFailed()
             return
         }
         outputTarget = target
 
-        // Step 3: Determine effective audio option
         val effectiveAudio = resolveEffectiveAudioOption(config)
         val hasAudio = effectiveAudio != AudioSourceOption.NONE
 
@@ -272,6 +343,7 @@ class RecordingCoordinator private constructor(private val appContext: Context) 
                 bitrateBps = config.effectiveBitrateBps(),
                 muxerCoordinator = muxer,
                 onEncoderError = { err ->
+                    AppLogger.e(tag, "Erro assíncrono do encoder: $err")
                     _state.update { it.copy(errorMessage = err) }
                     stopRecordingFromServiceOrSystem()
                 }
@@ -279,11 +351,6 @@ class RecordingCoordinator private constructor(private val appContext: Context) 
             encoder.start()
             videoEncoder = encoder
 
-            val inputSurface = encoder.inputSurface
-                ?: throw IllegalStateException("Superfície de entrada do encoder nula")
-
-            // Step 4: Start audio capture & AAC encoder if enabled
-            var audioStarted = false
             if (hasAudio) {
                 val mixer = AudioCaptureMixer(
                     audioOption = effectiveAudio,
@@ -296,11 +363,10 @@ class RecordingCoordinator private constructor(private val appContext: Context) 
                         _state.update { it.copy(statusNote = warn) }
                     }
                 )
-                audioStarted = mixer.start()
+                val audioStarted = mixer.start()
                 if (audioStarted) {
                     audioMixer = mixer
                 } else {
-                    // Fallback: recreate muxer without audio if audio hardware refused to init
                     muxer.stopAndRelease()
                     val videoOnlyMuxer = MediaMuxerCoordinator(target, hasAudioTrack = false)
                     muxerCoordinator = videoOnlyMuxer
@@ -312,6 +378,7 @@ class RecordingCoordinator private constructor(private val appContext: Context) 
                         bitrateBps = config.effectiveBitrateBps(),
                         muxerCoordinator = videoOnlyMuxer,
                         onEncoderError = { err ->
+                            AppLogger.e(tag, "Erro assíncrono do encoder (sem áudio): $err")
                             _state.update { it.copy(errorMessage = err) }
                             stopRecordingFromServiceOrSystem()
                         }
@@ -324,12 +391,10 @@ class RecordingCoordinator private constructor(private val appContext: Context) 
             val finalEncoderSurface = videoEncoder?.inputSurface
                 ?: throw IllegalStateException("Superfície final do encoder nula")
 
-            // Step 5: Connect GL engine to encoder surface
             glEngine.setMode(config.captureMode)
             glEngine.setPipConfig(config.pipCorner, config.pipSizePercent)
             glEngine.startEncoderSurface(finalEncoderSurface, outWidth, outHeight, config.fps)
 
-            // Step 6: Start VirtualDisplay for Screen capture
             if (config.captureMode.usesScreen) {
                 glEngine.resetScreenFrameFlag()
                 glEngine.configureScreenInputSize(screenW, screenH)
@@ -347,7 +412,6 @@ class RecordingCoordinator private constructor(private val appContext: Context) 
                 )
             }
 
-            // Step 7: Start CameraX if mode uses Camera
             if (config.captureMode.usesCamera && hasCameraPermission()) {
                 cameraController.startCamera(config.cameraLens)
             }
@@ -365,9 +429,10 @@ class RecordingCoordinator private constructor(private val appContext: Context) 
                     errorMessage = null
                 )
             }
+            AppLogger.i(tag, "Gravação ativa em ${outWidth}x${outHeight} (16:9).")
             onStarted()
-        } catch (e: Exception) {
-            Log.e(tag, "Falha ao iniciar sessão de gravação", e)
+        } catch (e: Throwable) {
+            AppLogger.e(tag, "Falha ao iniciar sessão de gravação", e)
             cleanupFailedStart()
             _state.update {
                 it.copy(
@@ -391,6 +456,7 @@ class RecordingCoordinator private constructor(private val appContext: Context) 
                 audioLevel = 0f
             )
         }
+        AppLogger.i(tag, "Gravação pausada em ${accumulatedActiveMs}ms.")
     }
 
     internal fun resumeRecordingInternal() {
@@ -399,6 +465,7 @@ class RecordingCoordinator private constructor(private val appContext: Context) 
         glEngine.setPaused(false)
         audioMixer?.setPaused(false)
         _state.update { it.copy(status = RecordingStatus.RECORDING) }
+        AppLogger.i(tag, "Gravação retomada.")
     }
 
     internal fun stopRecordingInternal(onStopped: () -> Unit) {
@@ -410,6 +477,7 @@ class RecordingCoordinator private constructor(private val appContext: Context) 
 
         _state.update { it.copy(status = RecordingStatus.STOPPING) }
         stopTimerLoop()
+        AppLogger.i(tag, "Parando gravação e finalizando MP4...")
 
         scope.launch(Dispatchers.IO) {
             glEngine.stopEncoderSurface()
@@ -442,6 +510,11 @@ class RecordingCoordinator private constructor(private val appContext: Context) 
                 storageRepository.finalizeOutputTarget(target, discard = !wroteData)
             }
 
+            AppLogger.i(
+                tag,
+                if (wroteData) "Gravação salva com sucesso: ${target?.displayName}" else "Gravação vazia descartada."
+            )
+
             _state.update {
                 it.copy(
                     status = RecordingStatus.IDLE,
@@ -456,9 +529,11 @@ class RecordingCoordinator private constructor(private val appContext: Context) 
     }
 
     private fun stopRecordingFromServiceOrSystem() {
-        appContext.startService(Intent(appContext, RecordingForegroundService::class.java).apply {
-            action = RecordingForegroundService.ACTION_STOP
-        })
+        runCatching {
+            appContext.startService(Intent(appContext, RecordingForegroundService::class.java).apply {
+                action = RecordingForegroundService.ACTION_STOP
+            })
+        }.onFailure { AppLogger.e(tag, "Falha ao parar serviço após callback do sistema", it) }
     }
 
     private fun cleanupFailedStart() {
@@ -486,10 +561,14 @@ class RecordingCoordinator private constructor(private val appContext: Context) 
         if (!option.usesInternal) return option
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q || !config.captureMode.usesScreen) {
             return if (option.usesMic) {
-                _state.update { it.copy(statusNote = "Áudio interno disponível apenas no Modo Tela; gravando Microfone.") }
+                val msg = "Áudio interno disponível apenas no Modo Tela; gravando Microfone."
+                AppLogger.w(tag, msg)
+                _state.update { it.copy(statusNote = msg) }
                 AudioSourceOption.MICROPHONE
             } else {
-                _state.update { it.copy(statusNote = "Áudio interno exige Modo Tela no Android 10+.") }
+                val msg = "Áudio interno exige Modo Tela no Android 10+."
+                AppLogger.w(tag, msg)
+                _state.update { it.copy(statusNote = msg) }
                 AudioSourceOption.NONE
             }
         }
@@ -505,7 +584,7 @@ class RecordingCoordinator private constructor(private val appContext: Context) 
                     val elapsed = accumulatedActiveMs + (System.currentTimeMillis() - activeSegmentStartMs).coerceAtLeast(0L)
                     _state.update { it.copy(elapsedMs = elapsed) }
                 }
-                delay(100L)
+                delay(150L)
             }
         }
     }

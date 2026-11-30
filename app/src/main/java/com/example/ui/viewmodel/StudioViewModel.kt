@@ -6,6 +6,8 @@ import android.graphics.Bitmap
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.data.SettingsRepository
+import com.example.logging.AppLogger
+import com.example.logging.LogEntry
 import com.example.model.AudioSourceOption
 import com.example.model.BitratePreset
 import com.example.model.CameraLens
@@ -18,6 +20,7 @@ import com.example.model.RecordingConfig
 import com.example.model.RecordingStatus
 import com.example.model.VideoResolutionPreset
 import com.example.recording.RecordingCoordinator
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -30,8 +33,9 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     val coordinator = RecordingCoordinator.getInstance(application)
     private val settingsRepo = SettingsRepository(application)
 
-    val hardwareCapabilities: HardwareCapabilities = coordinator.hardwareCapabilities
+    val hardwareCapabilities: StateFlow<HardwareCapabilities> = coordinator.hardwareCapabilities
     val recorderState: StateFlow<RecorderState> = coordinator.state
+    val logs: StateFlow<List<LogEntry>> = AppLogger.logs
 
     private val _config = MutableStateFlow(RecordingConfig())
     val config: StateFlow<RecordingConfig> = _config.asStateFlow()
@@ -78,10 +82,6 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         viewModelScope.launch { settingsRepo.updateCameraLens(next) }
     }
 
-    fun setCameraLens(lens: CameraLens) {
-        viewModelScope.launch { settingsRepo.updateCameraLens(lens) }
-    }
-
     fun setAudioSource(source: AudioSourceOption) {
         if (recorderState.value.status != RecordingStatus.IDLE) return
         viewModelScope.launch { settingsRepo.updateAudioSource(source) }
@@ -89,8 +89,9 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
 
     fun cycleAudioSource() {
         if (recorderState.value.status != RecordingStatus.IDLE) return
+        val caps = hardwareCapabilities.value
         val options = AudioSourceOption.entries.filter { option ->
-            !option.usesInternal || (hardwareCapabilities.supportsInternalAudio && _config.value.captureMode.usesScreen)
+            !option.usesInternal || (caps.supportsInternalAudio && _config.value.captureMode.usesScreen)
         }
         val currentIdx = options.indexOf(_config.value.audioSource)
         val next = options[(currentIdx + 1) % options.size]
@@ -99,10 +100,11 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
 
     fun setResolution(preset: VideoResolutionPreset) {
         if (recorderState.value.status != RecordingStatus.IDLE) return
-        if (!hardwareCapabilities.isResolutionSupported(preset)) return
+        val caps = hardwareCapabilities.value
+        if (!caps.isResolutionSupported(preset)) return
         viewModelScope.launch {
             settingsRepo.updateResolution(preset)
-            val supportedFps = hardwareCapabilities.supportedFpsFor(preset)
+            val supportedFps = caps.supportedFpsFor(preset)
             if (_config.value.fps !in supportedFps) {
                 settingsRepo.updateFps(supportedFps.lastOrNull() ?: 30)
             }
@@ -186,5 +188,43 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
 
     fun buildShareIntent(item: RecordedVideoItem): Intent {
         return coordinator.storageRepository.buildShareIntent(item)
+    }
+
+    fun runDiagnosticSnapshot() {
+        viewModelScope.launch(Dispatchers.Default) {
+            val caps = hardwareCapabilities.value
+            val cfg = _config.value
+            val st = recorderState.value
+            AppLogger.i(
+                "Diagnóstico",
+                "Snapshot gerado | status=${st.status.name}, modo=${cfg.captureMode.name}, res=${cfg.resolution.shortTag}@${cfg.fps}fps, encoder=${caps.encoderName}, max=${caps.maxSupportedWidth}x${caps.maxSupportedHeight}, mic/interno=${cfg.audioSource.name}"
+            )
+        }
+    }
+
+    fun clearLogs() {
+        AppLogger.clearLogs()
+    }
+
+    fun buildLogShareIntent(): Intent? {
+        return AppLogger.buildShareReportIntent(getApplication(), buildDiagnosticHeader())
+    }
+
+    fun buildLogClipboardText(): String {
+        return AppLogger.buildPlainTextSummary(buildDiagnosticHeader())
+    }
+
+    private fun buildDiagnosticHeader(): String {
+        val caps = hardwareCapabilities.value
+        val cfg = _config.value
+        val st = recorderState.value
+        return buildString {
+            appendLine("Encoder AVC: ${caps.encoderName}")
+            appendLine("Resolução Máx Hardware: ${caps.maxSupportedWidth}x${caps.maxSupportedHeight}")
+            appendLine("Câmeras: Frontal=${caps.hasFrontCamera}, Traseira=${caps.hasBackCamera}")
+            appendLine("Áudio Interno Suportado: ${caps.supportsInternalAudio}")
+            appendLine("Config Ativa: modo=${cfg.captureMode.name}, lente=${cfg.cameraLens.name}, res=${cfg.resolution.shortTag}, fps=${cfg.fps}, audio=${cfg.audioSource.name}")
+            append("Status Atual: ${st.status.name}")
+        }
     }
 }

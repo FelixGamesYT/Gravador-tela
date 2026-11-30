@@ -11,18 +11,22 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.os.Build
+import android.os.Handler
 import android.os.IBinder
+import android.os.Looper
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
 import com.example.MainActivity
 import com.example.R
+import com.example.logging.AppLogger
 import com.example.model.RecordingStatus
 
 class RecordingForegroundService : Service() {
 
     private lateinit var coordinator: RecordingCoordinator
     private lateinit var notificationManager: NotificationManager
+    private val mainHandler = Handler(Looper.getMainLooper())
 
     override fun onCreate() {
         super.onCreate()
@@ -46,8 +50,10 @@ class RecordingForegroundService : Service() {
             }
             ACTION_STOP -> {
                 coordinator.stopRecordingInternal {
-                    ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
-                    stopSelf()
+                    mainHandler.post {
+                        ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
+                        stopSelf()
+                    }
                 }
             }
         }
@@ -70,18 +76,27 @@ class RecordingForegroundService : Service() {
         val notification = buildNotification(RecordingStatus.RECORDING)
         val fgsTypes = computeForegroundServiceTypes()
 
-        // CRITICAL: Must call startForeground BEFORE MediaProjectionManager.getMediaProjection()
-        ServiceCompat.startForeground(this, NOTIFICATION_ID, notification, fgsTypes)
+        try {
+            // CRITICAL: Call startForeground immediately on main thread before MediaProjection
+            ServiceCompat.startForeground(this, NOTIFICATION_ID, notification, fgsTypes)
+        } catch (e: Throwable) {
+            AppLogger.e("ForegroundService", "Falha em startForeground (types=$fgsTypes)", e)
+            stopSelf()
+            return
+        }
 
-        coordinator.startRecordingInternal(
+        // Dispatch heavy initialization off Main Thread so onStartCommand returns immediately
+        coordinator.startRecordingAsync(
             projectionResultCode = resultCode,
             projectionData = resultData,
             onStarted = {
-                updateNotification(RecordingStatus.RECORDING)
+                mainHandler.post { updateNotification(RecordingStatus.RECORDING) }
             },
             onFailed = {
-                ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
-                stopSelf()
+                mainHandler.post {
+                    ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
+                    stopSelf()
+                }
             }
         )
     }
@@ -112,7 +127,9 @@ class RecordingForegroundService : Service() {
     }
 
     private fun updateNotification(status: RecordingStatus) {
-        notificationManager.notify(NOTIFICATION_ID, buildNotification(status))
+        runCatching {
+            notificationManager.notify(NOTIFICATION_ID, buildNotification(status))
+        }
     }
 
     private fun buildNotification(status: RecordingStatus): Notification {

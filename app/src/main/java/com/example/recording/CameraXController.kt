@@ -4,7 +4,6 @@ import android.content.Context
 import android.hardware.display.DisplayManager
 import android.os.Handler
 import android.os.Looper
-import android.util.Log
 import android.view.Display
 import android.view.Surface
 import androidx.camera.core.CameraSelector
@@ -14,6 +13,7 @@ import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.LifecycleRegistry
+import com.example.logging.AppLogger
 import com.example.model.CameraLens
 import java.util.concurrent.Executors
 
@@ -69,7 +69,7 @@ class CameraXController(
         activeLens = lens
         mainHandler.post {
             lifecycleOwner.moveToResumed()
-            displayManager?.registerDisplayListener(displayListener, mainHandler)
+            runCatching { displayManager?.registerDisplayListener(displayListener, mainHandler) }
             val providerFuture = ProcessCameraProvider.getInstance(context)
             providerFuture.addListener({
                 try {
@@ -77,7 +77,7 @@ class CameraXController(
                     cameraProvider = provider
                     bindInternal(provider, activeLens)
                 } catch (e: Exception) {
-                    Log.e(tag, "Falha ao obter ProcessCameraProvider", e)
+                    AppLogger.e(tag, "Falha ao obter ProcessCameraProvider", e)
                     onCameraError("Erro ao inicializar câmera: ${e.localizedMessage ?: "desconhecido"}")
                 }
             }, ContextCompat.getMainExecutor(context))
@@ -106,7 +106,9 @@ class CameraXController(
             }
 
             if (!provider.hasCamera(selector)) {
-                onCameraError("Câmera ${lens.label.lowercase()} não disponível neste dispositivo.")
+                val msg = "Câmera ${lens.label.lowercase()} não disponível neste dispositivo."
+                AppLogger.w(tag, msg)
+                onCameraError(msg)
                 return
             }
 
@@ -115,6 +117,12 @@ class CameraXController(
                 .build()
 
             preview.setSurfaceProvider(cameraExecutor) { request ->
+                if (!glEngine.ensureSurfacesReady(2000L)) {
+                    AppLogger.w(tag, "Superfície GL da câmera ainda não pronta; recusando SurfaceRequest.")
+                    request.willNotProvideSurface()
+                    return@setSurfaceProvider
+                }
+
                 val resolution = request.resolution
                 val cameraSt = glEngine.cameraSurfaceTexture
                 val cameraSurf = glEngine.cameraSurface
@@ -135,7 +143,7 @@ class CameraXController(
 
                 request.provideSurface(cameraSurf, cameraExecutor) { result ->
                     if (result.resultCode != androidx.camera.core.SurfaceRequest.Result.RESULT_SURFACE_USED_SUCCESSFULLY) {
-                        Log.d(tag, "CameraX surface result: ${result.resultCode}")
+                        AppLogger.w(tag, "CameraX surface result code: ${result.resultCode}")
                     }
                 }
             }
@@ -143,9 +151,10 @@ class CameraXController(
             previewUseCase = preview
             provider.bindToLifecycle(lifecycleOwner, selector, preview)
             isBound = true
+            AppLogger.i(tag, "Câmera ${lens.label} vinculada com sucesso.")
         } catch (e: Exception) {
             isBound = false
-            Log.e(tag, "Erro ao vincular câmera", e)
+            AppLogger.e(tag, "Erro ao vincular câmera ${lens.label}", e)
             onCameraError("Não foi possível abrir a câmera ${lens.label.lowercase()}: ${e.localizedMessage ?: "hardware ocupado"}")
         }
     }

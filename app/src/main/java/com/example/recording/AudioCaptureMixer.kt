@@ -11,7 +11,7 @@ import android.media.MediaFormat
 import android.media.MediaRecorder
 import android.media.projection.MediaProjection
 import android.os.Build
-import android.util.Log
+import com.example.logging.AppLogger
 import com.example.model.AudioSourceOption
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
@@ -44,6 +44,7 @@ class AudioCaptureMixer(
     private val stopRequested = AtomicBoolean(false)
 
     private var samplesEncodedCount = 0L
+    private var lastLevelEmitMs = 0L
 
     @SuppressLint("MissingPermission")
     fun start(): Boolean {
@@ -59,7 +60,9 @@ class AudioCaptureMixer(
         if (wantMic) {
             micRecord = createMicRecord(bufferSizeBytes)
             if (micRecord == null) {
-                onWarning("Microfone indisponível neste momento.")
+                val msg = "Microfone indisponível neste momento."
+                AppLogger.w(tag, msg)
+                onWarning(msg)
             }
         }
 
@@ -67,14 +70,19 @@ class AudioCaptureMixer(
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && mediaProjection != null) {
                 internalRecord = createInternalAudioRecord(mediaProjection, bufferSizeBytes)
                 if (internalRecord == null) {
-                    onWarning("Captura de áudio interno indisponível para este modo.")
+                    val msg = "Captura de áudio interno indisponível para este modo."
+                    AppLogger.w(tag, msg)
+                    onWarning(msg)
                 }
             } else {
-                onWarning("Áudio interno exige Android 10+ e Modo Tela.")
+                val msg = "Áudio interno exige Android 10+ e Modo Tela."
+                AppLogger.w(tag, msg)
+                onWarning(msg)
             }
         }
 
         if (micRecord == null && internalRecord == null) {
+            AppLogger.w(tag, "Nenhuma fonte de áudio inicializada; gravando sem trilha de áudio.")
             return false
         }
 
@@ -97,13 +105,16 @@ class AudioCaptureMixer(
         stopRequested.set(false)
         samplesEncodedCount = 0L
 
-        micRecord?.startRecording()
-        internalRecord?.startRecording()
+        runCatching { micRecord?.startRecording() }
+            .onFailure { AppLogger.e(tag, "Falha startRecording Mic", it) }
+        runCatching { internalRecord?.startRecording() }
+            .onFailure { AppLogger.e(tag, "Falha startRecording Interno", it) }
 
         val readShorts = (minBufBytes / 2).coerceAtLeast(1024)
 
         drainThread = Thread({ drainLoop() }, "AudioDrainThread").apply { start() }
         captureThread = Thread({ captureLoop(readShorts) }, "AudioCaptureThread").apply { start() }
+        AppLogger.i(tag, "Áudio iniciado: opção=${audioOption.name}, mic=${micRecord != null}, interno=${internalRecord != null}")
         return true
     }
 
@@ -122,7 +133,7 @@ class AudioCaptureMixer(
                 null
             }
         } catch (e: Exception) {
-            Log.w(tag, "Erro ao inicializar AudioRecord Mic: ${e.message}")
+            AppLogger.e(tag, "Erro ao inicializar AudioRecord Mic", e)
             null
         }
     }
@@ -151,7 +162,7 @@ class AudioCaptureMixer(
                 null
             }
         } catch (e: Exception) {
-            Log.w(tag, "Erro ao inicializar AudioPlaybackCapture: ${e.message}")
+            AppLogger.e(tag, "Erro ao inicializar AudioPlaybackCapture", e)
             null
         }
     }
@@ -175,7 +186,10 @@ class AudioCaptureMixer(
                 if (micCount > 0) micCount else 0,
                 if (intCount > 0) intCount else 0
             )
-            if (validSamples <= 0) continue
+            if (validSamples <= 0) {
+                if (stopRequested.get()) break
+                continue
+            }
 
             if (isPaused.get()) {
                 continue
@@ -190,26 +204,30 @@ class AudioCaptureMixer(
                 val norm = abs(mixed) / 32768.0
                 sumSquares += norm * norm
             }
-            val rms = sqrt(sumSquares / validSamples).toFloat().coerceIn(0f, 1f)
-            onAudioLevel((rms * 2.2f).coerceIn(0f, 1f))
+
+            val nowMs = System.currentTimeMillis()
+            if (nowMs - lastLevelEmitMs >= 70L) {
+                lastLevelEmitMs = nowMs
+                val rms = sqrt(sumSquares / validSamples).toFloat().coerceIn(0f, 1f)
+                onAudioLevel((rms * 2.2f).coerceIn(0f, 1f))
+            }
 
             ByteBuffer.wrap(byteBuf, 0, validSamples * 2)
                 .order(ByteOrder.LITTLE_ENDIAN)
                 .asShortBuffer()
                 .put(mixedBuf, 0, validSamples)
 
-            queueToEncoder(byteBuf, validSamples * 2, validSamples / channelCount)
+            queueToEncoder(byteBuf, validSamples * 2)
         }
 
-        // Send End-of-Stream to audio encoder
         signalEncoderEos()
         onAudioLevel(0f)
     }
 
-    private fun queueToEncoder(data: ByteArray, sizeBytes: Int, framesCount: Int) {
+    private fun queueToEncoder(data: ByteArray, sizeBytes: Int) {
         val codec = audioCodec ?: return
         var offset = 0
-        while (offset < sizeBytes && isRunning.get()) {
+        while (offset < sizeBytes && isRunning.get() && !stopRequested.get()) {
             val inputIndex = try {
                 codec.dequeueInputBuffer(10_000L)
             } catch (_: Exception) {
@@ -224,7 +242,9 @@ class AudioCaptureMixer(
                 val chunkFrames = (chunk / 2) / channelCount
                 samplesEncodedCount += chunkFrames
                 offset += chunk
-                codec.queueInputBuffer(inputIndex, 0, chunk, ptsUs, 0)
+                runCatching {
+                    codec.queueInputBuffer(inputIndex, 0, chunk, ptsUs, 0)
+                }
             }
         }
     }
@@ -232,13 +252,13 @@ class AudioCaptureMixer(
     private fun signalEncoderEos() {
         val codec = audioCodec ?: return
         try {
-            val idx = codec.dequeueInputBuffer(50_000L)
+            val idx = codec.dequeueInputBuffer(30_000L)
             if (idx >= 0) {
                 val ptsUs = (samplesEncodedCount * 1_000_000L) / sampleRate
                 codec.queueInputBuffer(idx, 0, 0, ptsUs, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
             }
         } catch (e: Exception) {
-            Log.w(tag, "Erro ao enviar EOS de áudio: ${e.message}")
+            AppLogger.w(tag, "Erro ao enviar EOS de áudio: ${e.message}")
         }
     }
 
@@ -269,7 +289,7 @@ class AudioCaptureMixer(
                         outBuf.limit(bufferInfo.offset + bufferInfo.size)
                         muxerCoordinator.writeAudioSample(outBuf, bufferInfo)
                     }
-                    codec.releaseOutputBuffer(outIndex, false)
+                    runCatching { codec.releaseOutputBuffer(outIndex, false) }
                     if ((bufferInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) {
                         muxerCoordinator.markAudioEos()
                         break
@@ -281,17 +301,19 @@ class AudioCaptureMixer(
 
     fun stop() {
         stopRequested.set(true)
+        // Stop AudioRecord first so blocking read() wakes up immediately
+        runCatching { micRecord?.stop() }
+        runCatching { internalRecord?.stop() }
+
+        runCatching { captureThread?.join(1000L) }
         isRunning.set(false)
-        runCatching { captureThread?.join(1500L) }
-        runCatching { drainThread?.join(1500L) }
+        runCatching { drainThread?.join(1000L) }
         captureThread = null
         drainThread = null
 
-        runCatching { micRecord?.stop() }
         runCatching { micRecord?.release() }
         micRecord = null
 
-        runCatching { internalRecord?.stop() }
         runCatching { internalRecord?.release() }
         internalRecord = null
 

@@ -12,8 +12,8 @@ import android.opengl.GLES20
 import android.opengl.Matrix
 import android.os.Handler
 import android.os.HandlerThread
-import android.util.Log
 import android.view.Surface
+import com.example.logging.AppLogger
 import com.example.model.CaptureMode
 import com.example.model.PipCorner
 import java.nio.ByteBuffer
@@ -23,10 +23,9 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 
 /**
- * OpenGL ES 2.0 + EGL14 rendering engine.
+ * Non-blocking OpenGL ES 2.0 + EGL14 engine.
  * Intentionally stretches ANY source aspect ratio (vertical phone screen, vertical camera,
  * 4:3, split-screen, etc.) directly into a full 16:9 frame with ZERO letterboxing and ZERO cropping.
- * Renders simultaneously to the live 16:9 preview Surface and the MediaCodec 16:9 encoder Surface.
  */
 class StretchGlEngine {
 
@@ -57,13 +56,17 @@ class StretchGlEngine {
     private var screenTexId = 0
     private var cameraTexId = 0
 
+    @Volatile
     var screenSurfaceTexture: SurfaceTexture? = null
         private set
+    @Volatile
     var screenSurface: Surface? = null
         private set
 
+    @Volatile
     var cameraSurfaceTexture: SurfaceTexture? = null
         private set
+    @Volatile
     var cameraSurface: Surface? = null
         private set
 
@@ -73,6 +76,8 @@ class StretchGlEngine {
     private var isRecordingActive: Boolean = false
     @Volatile
     private var isPaused: Boolean = false
+    @Volatile
+    private var isAppCapturedVisible: Boolean = true
     @Volatile
     private var pipCorner: PipCorner = PipCorner.BOTTOM_RIGHT
     @Volatile
@@ -93,6 +98,7 @@ class StretchGlEngine {
     private var pauseStartNs: Long = 0L
     private var targetFps: Int = 30
     private var lastEncodedPtsNs: Long = -1L
+    private var lastWallEncodeNs: Long = 0L
 
     private val screenStMatrix = FloatArray(16).apply { Matrix.setIdentityM(this, 0) }
     private val cameraStMatrix = FloatArray(16).apply { Matrix.setIdentityM(this, 0) }
@@ -105,7 +111,6 @@ class StretchGlEngine {
         .order(ByteOrder.nativeOrder())
         .asFloatBuffer()
         .apply {
-            // Interleaved: X, Y, U, V (Triangle strip: BL, BR, TL, TR)
             put(
                 floatArrayOf(
                     -1f, -1f, 0f, 0f,
@@ -119,6 +124,10 @@ class StretchGlEngine {
 
     private var heartbeatRunnable: Runnable? = null
 
+    /**
+     * Starts the GL thread without blocking the calling thread (zero ANR risk).
+     * Subsequent operations posted to glHandler execute strictly in FIFO order after init.
+     */
     fun start() {
         if (glThread != null) return
         val thread = HandlerThread("StretchGlThread").apply { start() }
@@ -126,14 +135,25 @@ class StretchGlEngine {
         val handler = Handler(thread.looper)
         glHandler = handler
 
-        val latch = CountDownLatch(1)
         handler.post {
-            initEgl()
-            initShaders()
-            initExternalTextures()
-            latch.countDown()
+            try {
+                initEgl()
+                initShaders()
+                initExternalTextures()
+                AppLogger.i(tag, "Pipeline OpenGL ES / EGL14 inicializado.")
+            } catch (e: Throwable) {
+                AppLogger.e(tag, "Falha ao inicializar OpenGL ES / EGL14", e)
+            }
         }
-        latch.await(3, TimeUnit.SECONDS)
+    }
+
+    fun ensureSurfacesReady(timeoutMs: Long = 2500L): Boolean {
+        val handler = glHandler ?: return false
+        if (screenSurface != null && cameraSurface != null) return true
+        val latch = CountDownLatch(1)
+        handler.post { latch.countDown() }
+        return latch.await(timeoutMs, TimeUnit.MILLISECONDS) &&
+            screenSurface != null && cameraSurface != null
     }
 
     fun setMode(mode: CaptureMode) {
@@ -147,6 +167,10 @@ class StretchGlEngine {
         glHandler?.post { renderPreviewOnly() }
     }
 
+    fun setAppCapturedVisible(visible: Boolean) {
+        isAppCapturedVisible = visible
+    }
+
     fun setCameraTransform(rotationDegrees: Int, isMirroring: Boolean) {
         cameraRotationDegrees = rotationDegrees
         cameraMirroring = isMirroring
@@ -155,14 +179,14 @@ class StretchGlEngine {
     fun configureScreenInputSize(width: Int, height: Int) {
         if (width <= 0 || height <= 0) return
         glHandler?.post {
-            screenSurfaceTexture?.setDefaultBufferSize(width, height)
+            runCatching { screenSurfaceTexture?.setDefaultBufferSize(width, height) }
         }
     }
 
     fun attachPreviewSurface(surfaceTexture: SurfaceTexture?, width: Int, height: Int) {
         glHandler?.post {
             destroyPreviewEglSurface()
-            if (surfaceTexture != null && eglDisplay != EGL14.EGL_NO_DISPLAY) {
+            if (surfaceTexture != null && eglDisplay != EGL14.EGL_NO_DISPLAY && eglConfig != null) {
                 previewWidth = width.coerceAtLeast(16)
                 previewHeight = height.coerceAtLeast(16)
                 val attrs = intArrayOf(EGL14.EGL_NONE)
@@ -174,36 +198,54 @@ class StretchGlEngine {
         }
     }
 
+    /**
+     * Releases preview EGLSurface first and then releases the TextureView's SurfaceTexture
+     * on the GL thread to prevent SurfaceFlinger/BufferQueue stalls on the Main Thread.
+     */
+    fun detachPreviewSurface(surfaceTextureToRelease: SurfaceTexture?) {
+        glHandler?.post {
+            destroyPreviewEglSurface()
+            runCatching { surfaceTextureToRelease?.release() }
+        }
+    }
+
     fun updatePreviewSize(width: Int, height: Int) {
         previewWidth = width.coerceAtLeast(16)
         previewHeight = height.coerceAtLeast(16)
     }
 
     fun startEncoderSurface(encoderInputSurface: Surface, width: Int, height: Int, fps: Int) {
+        val handler = glHandler ?: return
         val latch = CountDownLatch(1)
-        glHandler?.post {
-            destroyEncoderEglSurface()
-            encoderWidth = width
-            encoderHeight = height
-            targetFps = fps.coerceIn(15, 60)
-            isRecordingActive = true
-            isPaused = false
-            recordingStartNs = System.nanoTime()
-            totalPausedNs = 0L
-            pauseStartNs = 0L
-            lastEncodedPtsNs = -1L
+        handler.post {
+            try {
+                destroyEncoderEglSurface()
+                encoderWidth = width
+                encoderHeight = height
+                targetFps = fps.coerceIn(15, 60)
+                isRecordingActive = true
+                isPaused = false
+                recordingStartNs = System.nanoTime()
+                totalPausedNs = 0L
+                pauseStartNs = 0L
+                lastEncodedPtsNs = -1L
+                lastWallEncodeNs = 0L
 
-            val attrs = intArrayOf(EGL14.EGL_NONE)
-            encoderEglSurface = EGL14.eglCreateWindowSurface(
-                eglDisplay,
-                eglConfig,
-                encoderInputSurface,
-                attrs,
-                0
-            )
-            scheduleHeartbeat()
-            renderAllOutputs()
-            latch.countDown()
+                val attrs = intArrayOf(EGL14.EGL_NONE)
+                encoderEglSurface = EGL14.eglCreateWindowSurface(
+                    eglDisplay,
+                    eglConfig,
+                    encoderInputSurface,
+                    attrs,
+                    0
+                )
+                scheduleHeartbeat()
+                renderAllOutputs(allowEncoderThrottle = false)
+            } catch (e: Throwable) {
+                AppLogger.e(tag, "Erro ao conectar superfície do encoder no EGL", e)
+            } finally {
+                latch.countDown()
+            }
         }
         latch.await(2, TimeUnit.SECONDS)
     }
@@ -223,16 +265,17 @@ class StretchGlEngine {
     }
 
     fun stopEncoderSurface() {
+        val handler = glHandler ?: return
+        isRecordingActive = false
+        isPaused = false
         val latch = CountDownLatch(1)
-        glHandler?.post {
-            isRecordingActive = false
-            isPaused = false
-            heartbeatRunnable?.let { glHandler?.removeCallbacks(it) }
+        handler.post {
+            heartbeatRunnable?.let { handler.removeCallbacks(it) }
             heartbeatRunnable = null
             destroyEncoderEglSurface()
             latch.countDown()
         }
-        latch.await(2, TimeUnit.SECONDS)
+        latch.await(1200, TimeUnit.MILLISECONDS)
     }
 
     fun resetScreenFrameFlag() {
@@ -272,7 +315,7 @@ class StretchGlEngine {
             destroyEgl()
             latch.countDown()
         }
-        latch.await(2, TimeUnit.SECONDS)
+        latch.await(1500, TimeUnit.MILLISECONDS)
         glThread?.quitSafely()
         glThread = null
         glHandler = null
@@ -282,11 +325,15 @@ class StretchGlEngine {
         val handler = glHandler ?: return
         heartbeatRunnable?.let { handler.removeCallbacks(it) }
         val intervalMs = (1000L / targetFps.coerceAtLeast(15)).coerceAtLeast(16L)
+        val stallThresholdNs = intervalMs * 1_300_000L
         val runnable = object : Runnable {
             override fun run() {
                 if (!isRecordingActive) return
                 if (!isPaused) {
-                    renderEncoderOnly()
+                    val now = System.nanoTime()
+                    if (now - lastWallEncodeNs >= stallThresholdNs) {
+                        renderEncoderOnly(allowThrottle = false)
+                    }
                 }
                 handler.postDelayed(this, intervalMs)
             }
@@ -412,7 +459,7 @@ class StretchGlEngine {
                     st.updateTexImage()
                     st.getTransformMatrix(screenStMatrix)
                     hasScreenFrame = true
-                    renderAllOutputs()
+                    renderAllOutputs(allowEncoderThrottle = true)
                 }
             }, handler)
         }
@@ -424,17 +471,17 @@ class StretchGlEngine {
                     st.updateTexImage()
                     st.getTransformMatrix(cameraStMatrix)
                     hasCameraFrame = true
-                    renderAllOutputs()
+                    renderAllOutputs(allowEncoderThrottle = true)
                 }
             }, handler)
         }
         cameraSurface = Surface(cameraSurfaceTexture)
     }
 
-    private fun renderAllOutputs() {
+    private fun renderAllOutputs(allowEncoderThrottle: Boolean) {
         renderPreviewOnly()
         if (isRecordingActive && !isPaused) {
-            renderEncoderOnly()
+            renderEncoderOnly(allowThrottle = allowEncoderThrottle)
         }
     }
 
@@ -446,16 +493,23 @@ class StretchGlEngine {
         makeDummyCurrent()
     }
 
-    private fun renderEncoderOnly() {
+    private fun renderEncoderOnly(allowThrottle: Boolean) {
         if (!isRecordingActive || isPaused || encoderEglSurface == EGL14.EGL_NO_SURFACE) return
-        if (!EGL14.eglMakeCurrent(eglDisplay, encoderEglSurface, encoderEglSurface, eglContext)) return
 
         val nowNs = System.nanoTime()
+        if (allowThrottle && lastWallEncodeNs > 0L) {
+            val minStepNs = (850_000_000L / targetFps.coerceAtLeast(15))
+            if (nowNs - lastWallEncodeNs < minStepNs) return
+        }
+
+        if (!EGL14.eglMakeCurrent(eglDisplay, encoderEglSurface, encoderEglSurface, eglContext)) return
+
         var ptsNs = (nowNs - recordingStartNs - totalPausedNs).coerceAtLeast(0L)
         if (ptsNs <= lastEncodedPtsNs) {
-            ptsNs = lastEncodedPtsNs + 1_000_000L // Ensure strictly monotonic PTS (min +1ms)
+            ptsNs = lastEncodedPtsNs + 1_000_000L
         }
         lastEncodedPtsNs = ptsNs
+        lastWallEncodeNs = nowNs
 
         drawScene(encoderWidth, encoderHeight, isForPreview = false)
         EGLExt.eglPresentationTimeANDROID(eglDisplay, encoderEglSurface, ptsNs)
@@ -471,7 +525,7 @@ class StretchGlEngine {
 
         when (currentMode) {
             CaptureMode.SCREEN -> {
-                if (hasScreenFrame) {
+                if (hasScreenFrame && !isForPreview) {
                     drawFullQuad(screenTexId, screenStMatrix)
                 }
             }
@@ -482,16 +536,19 @@ class StretchGlEngine {
                 }
             }
             CaptureMode.SCREEN_AND_CAMERA -> {
-                if (hasScreenFrame) {
-                    drawFullQuad(screenTexId, screenStMatrix)
-                }
-                if (hasCameraFrame) {
-                    buildCameraTexMatrix(workTexMatrix)
-                    if (hasScreenFrame || !isForPreview) {
-                        drawPipQuad(cameraTexId, workTexMatrix, viewportWidth, viewportHeight)
-                    } else {
-                        // Before screen capture starts, show live stretched camera in preview
+                // Avoid VirtualDisplay -> TextureView infinite feedback loop in preview while app is visible
+                if (isForPreview) {
+                    if (hasCameraFrame) {
+                        buildCameraTexMatrix(workTexMatrix)
                         drawFullQuad(cameraTexId, workTexMatrix)
+                    }
+                } else {
+                    if (hasScreenFrame) {
+                        drawFullQuad(screenTexId, screenStMatrix)
+                    }
+                    if (hasCameraFrame) {
+                        buildCameraTexMatrix(workTexMatrix)
+                        drawPipQuad(cameraTexId, workTexMatrix, viewportWidth, viewportHeight)
                     }
                 }
             }
@@ -507,8 +564,6 @@ class StretchGlEngine {
         val marginX = 0.045f
         val marginY = 0.06f
 
-        // Compute normalized [-1..1] center and half-extents for 16:9 PiP rectangle
-        // In NDC, width = 2 * scale, height = 2 * scale (keeps exact 16:9 inside 16:9 viewport)
         val halfW = scale
         val halfH = scale
 
@@ -521,7 +576,6 @@ class StretchGlEngine {
             PipCorner.TOP_RIGHT, PipCorner.TOP_LEFT -> 1f - marginY - halfH
         }
 
-        // Draw crisp 3px crimson/cyan border via glScissor around the PiP box
         val pxLeft = (((centerX - halfW + 1f) * 0.5f) * vpWidth).toInt()
         val pxBottom = (((centerY - halfH + 1f) * 0.5f) * vpHeight).toInt()
         val pxW = (halfW * vpWidth).toInt()
