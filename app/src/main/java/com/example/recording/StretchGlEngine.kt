@@ -21,6 +21,7 @@ import com.example.model.CaptureMode
 import com.example.model.CompositionMath
 import com.example.model.CompositionMode
 import com.example.model.PipCorner
+import com.example.model.PipRectLayout
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.FloatBuffer
@@ -117,7 +118,8 @@ class StretchGlEngine {
     @Volatile
     private var cameraSourceHeight: Int = 0
     @Volatile
-    private var cameraFramingMode: CameraFramingMode = CameraFramingMode.STRETCH_FILL
+    private var cameraFramingMode: CameraFramingMode = CameraFramingMode.PRESERVE_ASPECT
+    private var loggedCameraMatrixGen: Long = -1L
 
     @Volatile
     private var frontPreviewMirrored: Boolean = true
@@ -309,10 +311,17 @@ class StretchGlEngine {
         glHandler?.post { renderPreviewOnly() }
     }
 
-    private fun buildCompositionMatrix(outMatrix: FloatArray, srcW: Int, srcH: Int, targetW: Int, targetH: Int) {
+    private fun buildCompositionMatrix(
+        outMatrix: FloatArray,
+        srcW: Int,
+        srcH: Int,
+        targetW: Int,
+        targetH: Int,
+        modeOverride: CompositionMode? = null
+    ) {
         Matrix.setIdentityM(outMatrix, 0)
         val xform = CompositionMath.computeTransform(
-            mode = compositionMode,
+            mode = modeOverride ?: compositionMode,
             srcW = srcW,
             srcH = srcH,
             targetW = targetW,
@@ -738,9 +747,16 @@ class StretchGlEngine {
             }
             CaptureMode.SCREEN_AND_CAMERA -> {
                 if (isForPreview && isSelfViewPipWindow) {
-                    // Floating mini self-view PiP window explicitly displays camera full-frame
+                    // Floating mini self-view PiP window keeps proportional framing cleanly
                     if (hasCameraFrame) {
-                        buildCompositionMatrix(workPosMatrix, effCamW, effCamH, viewportWidth, viewportHeight)
+                        buildCompositionMatrix(
+                            workPosMatrix,
+                            effCamW,
+                            effCamH,
+                            viewportWidth,
+                            viewportHeight,
+                            modeOverride = CompositionMode.PRESERVE
+                        )
                         buildCameraTexMatrix(
                             outMatrix = workTexMatrix,
                             targetWidth = viewportWidth,
@@ -750,37 +766,32 @@ class StretchGlEngine {
                         )
                         drawTexturedQuad(cameraTexId, workPosMatrix, workTexMatrix)
                     }
-                } else if (isForPreview) {
-                    // Safe non-recursive Screen + PiP Camera preview matching exact export geometry
-                    drawSafeScreenCanvas(viewportWidth, viewportHeight)
-                    if (hasCameraFrame) {
-                        val pipW = ((pipSizePercent / 100f) * viewportWidth).toInt().coerceAtLeast(16)
-                        val pipH = ((pipSizePercent / 100f) * viewportHeight).toInt().coerceAtLeast(16)
-                        buildCameraTexMatrix(
-                            outMatrix = workTexMatrix,
-                            targetWidth = pipW,
-                            targetHeight = pipH,
-                            isForPreview = true,
-                            applyFramingCrop = true
-                        )
-                        drawPipQuad(cameraTexId, workTexMatrix, viewportWidth, viewportHeight)
-                    }
                 } else {
-                    if (hasScreenFrame) {
+                    if (isForPreview) {
+                        // Safe non-recursive Screen + PiP Camera preview matching exact export geometry
+                        drawSafeScreenCanvas(viewportWidth, viewportHeight)
+                    } else if (hasScreenFrame) {
                         buildCompositionMatrix(workPosMatrix, screenSourceWidth, screenSourceHeight, viewportWidth, viewportHeight)
                         drawTexturedQuad(screenTexId, workPosMatrix, screenStMatrix)
                     }
                     if (hasCameraFrame) {
-                        val pipW = ((pipSizePercent / 100f) * viewportWidth).toInt().coerceAtLeast(16)
-                        val pipH = ((pipSizePercent / 100f) * viewportHeight).toInt().coerceAtLeast(16)
+                        val pipLayout = CompositionMath.computePipLayout(
+                            vpWidth = viewportWidth,
+                            vpHeight = viewportHeight,
+                            camWidth = effCamW,
+                            camHeight = effCamH,
+                            corner = pipCorner,
+                            sizePercent = pipSizePercent,
+                            framingMode = cameraFramingMode
+                        )
                         buildCameraTexMatrix(
                             outMatrix = workTexMatrix,
-                            targetWidth = pipW,
-                            targetHeight = pipH,
-                            isForPreview = false,
+                            targetWidth = pipLayout.pxWidth,
+                            targetHeight = pipLayout.pxHeight,
+                            isForPreview = isForPreview,
                             applyFramingCrop = true
                         )
-                        drawPipQuad(cameraTexId, workTexMatrix, viewportWidth, viewportHeight)
+                        drawPipQuad(cameraTexId, workTexMatrix, viewportWidth, viewportHeight, pipLayout)
                     }
                 }
             }
@@ -794,37 +805,43 @@ class StretchGlEngine {
      */
     private fun drawSafeScreenCanvas(viewportWidth: Int, viewportHeight: Int) {
         buildCompositionMatrix(workPosMatrix, screenSourceWidth, screenSourceHeight, viewportWidth, viewportHeight)
-        // Outer subtle cyan rim (slightly larger inside screen bounds)
+        // Hairline studio frame border
         Matrix.scaleM(workBorderMatrix, 0, workPosMatrix, 0, 1.0f, 1.0f, 1f)
-        drawSolidQuad(workBorderMatrix, 0.00f, 0.45f, 0.58f, 1.0f)
+        drawSolidQuad(workBorderMatrix, 0.09f, 0.16f, 0.24f, 1.0f)
 
-        // Inner dark studio screen canvas
-        Matrix.scaleM(workBorderMatrix, 0, workPosMatrix, 0, 0.988f, 0.982f, 1f)
-        drawSolidQuad(workBorderMatrix, 0.08f, 0.11f, 0.16f, 1.0f)
+        // Deep studio monitor canvas
+        Matrix.scaleM(workBorderMatrix, 0, workPosMatrix, 0, 0.992f, 0.986f, 1f)
+        drawSolidQuad(workBorderMatrix, 0.055f, 0.070f, 0.105f, 1.0f)
+
+        // Subtle broadcast rule-of-thirds guide lines inside screen canvas
+        val lineThicknessX = (2.0f / viewportWidth.coerceAtLeast(64)).coerceIn(0.002f, 0.01f)
+        val lineThicknessY = (2.0f / viewportHeight.coerceAtLeast(64)).coerceIn(0.002f, 0.01f)
+        val thirds = floatArrayOf(-0.333f, 0.333f)
+        for (pos in thirds) {
+            // Vertical guide
+            Matrix.translateM(workBorderMatrix, 0, workPosMatrix, 0, pos, 0f, 0f)
+            Matrix.scaleM(workBorderMatrix, 0, lineThicknessX, 0.986f, 1f)
+            drawSolidQuad(workBorderMatrix, 0.11f, 0.16f, 0.23f, 1.0f)
+
+            // Horizontal guide
+            Matrix.translateM(workBorderMatrix, 0, workPosMatrix, 0, 0f, pos, 0f)
+            Matrix.scaleM(workBorderMatrix, 0, 0.992f, lineThicknessY, 1f)
+            drawSolidQuad(workBorderMatrix, 0.11f, 0.16f, 0.23f, 1.0f)
+        }
     }
 
-    private fun drawPipQuad(texId: Int, texMatrix: FloatArray, vpWidth: Int, vpHeight: Int) {
-        val scale = pipSizePercent / 100f
-        val marginX = 0.045f
-        val marginY = 0.06f
-
-        val halfW = scale
-        val halfH = scale
-
-        val centerX = when (pipCorner) {
-            PipCorner.BOTTOM_RIGHT, PipCorner.TOP_RIGHT -> 1f - marginX - halfW
-            PipCorner.BOTTOM_LEFT, PipCorner.TOP_LEFT -> -1f + marginX + halfW
-        }
-        val centerY = when (pipCorner) {
-            PipCorner.BOTTOM_RIGHT, PipCorner.BOTTOM_LEFT -> -1f + marginY + halfH
-            PipCorner.TOP_RIGHT, PipCorner.TOP_LEFT -> 1f - marginY - halfH
-        }
-
-        val pxLeft = (((centerX - halfW + 1f) * 0.5f) * vpWidth).toInt()
-        val pxBottom = (((centerY - halfH + 1f) * 0.5f) * vpHeight).toInt()
-        val pxW = (halfW * vpWidth).toInt()
-        val pxH = (halfH * vpHeight).toInt()
-        val border = (vpHeight / 240).coerceIn(2, 5)
+    private fun drawPipQuad(
+        texId: Int,
+        texMatrix: FloatArray,
+        vpWidth: Int,
+        vpHeight: Int,
+        layout: PipRectLayout
+    ) {
+        val pxLeft = (((layout.centerX - layout.halfW + 1f) * 0.5f) * vpWidth).toInt()
+        val pxBottom = (((layout.centerY - layout.halfH + 1f) * 0.5f) * vpHeight).toInt()
+        val pxW = (layout.halfW * vpWidth).toInt()
+        val pxH = (layout.halfH * vpHeight).toInt()
+        val border = (vpHeight / 260).coerceIn(2, 4)
 
         val sLeft = (pxLeft - border).coerceIn(0, vpWidth)
         val sBottom = (pxBottom - border).coerceIn(0, vpHeight)
@@ -833,13 +850,13 @@ class StretchGlEngine {
 
         GLES20.glEnable(GLES20.GL_SCISSOR_TEST)
         GLES20.glScissor(sLeft, sBottom, sWidth, sHeight)
-        GLES20.glClearColor(1.0f, 0.23f, 0.305f, 1.0f)
+        GLES20.glClearColor(0.95f, 0.22f, 0.30f, 1.0f)
         GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
         GLES20.glDisable(GLES20.GL_SCISSOR_TEST)
 
         Matrix.setIdentityM(workPosMatrix, 0)
-        Matrix.translateM(workPosMatrix, 0, centerX, centerY, 0f)
-        Matrix.scaleM(workPosMatrix, 0, halfW, halfH, 1f)
+        Matrix.translateM(workPosMatrix, 0, layout.centerX, layout.centerY, 0f)
+        Matrix.scaleM(workPosMatrix, 0, layout.halfW, layout.halfH, 1f)
 
         drawTexturedQuad(texId, workPosMatrix, texMatrix)
     }
@@ -904,8 +921,16 @@ class StretchGlEngine {
             camOrientedWidth = cameraSourceWidth,
             camOrientedHeight = cameraSourceHeight,
             targetWidth = targetWidth,
-            targetHeight = targetHeight
+            targetHeight = targetHeight,
+            isMirroring = cameraHalMirroring
         )
+        if (loggedCameraMatrixGen != cameraTransformGeneration && hasCameraFrame) {
+            loggedCameraMatrixGen = cameraTransformGeneration
+            AppLogger.i(
+                tag,
+                "GL Matrix[$activeCameraLens gen=$cameraTransformGeneration]: st=[${cameraStMatrix[0]},${cameraStMatrix[4]}; ${cameraStMatrix[1]},${cameraStMatrix[5]}] -> tex=[${outMatrix[0]},${outMatrix[4]}; ${outMatrix[1]},${outMatrix[5]}], rot=$cameraRotationDegrees+$cameraManualRotation, mirror=$wantMirror"
+            )
+        }
     }
 
     private fun makeDummyCurrent() {

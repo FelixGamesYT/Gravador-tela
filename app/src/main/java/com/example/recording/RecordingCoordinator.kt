@@ -438,6 +438,7 @@ class RecordingCoordinator private constructor(private val appContext: Context) 
             var hasAudioTrack = false
             if (wantAudio) {
                 val mixer = AudioCaptureMixer(
+                    context = appContext,
                     audioOption = effectiveAudio,
                     mediaProjection = mediaProjection,
                     initialMuxerCoordinator = null,

@@ -92,7 +92,7 @@ class SettingsRepository(private val context: Context) {
             cropOffsetX = (prefs[Keys.CROP_OFFSET_X] ?: 0f).coerceIn(-1f, 1f),
             cropOffsetY = (prefs[Keys.CROP_OFFSET_Y] ?: 0f).coerceIn(-1f, 1f),
             cropZoom = (prefs[Keys.CROP_ZOOM] ?: 1f).coerceIn(1f, 3f),
-            framingMode = prefs[Keys.FRAMING_MODE]?.let { enumOrDefault(it, CameraFramingMode.STRETCH_FILL) } ?: CameraFramingMode.STRETCH_FILL,
+            framingMode = prefs[Keys.FRAMING_MODE]?.let { enumOrDefault(it, CameraFramingMode.PRESERVE_ASPECT) } ?: CameraFramingMode.PRESERVE_ASPECT,
             mirrorMode = legacyMirror,
             cameraManualRotation = ((prefs[Keys.CAMERA_MANUAL_ROTATION] ?: 0) % 360 + 360) % 360,
             previewMirrorMode = legacyPreview ?: CameraMirrorMode.AUTO,

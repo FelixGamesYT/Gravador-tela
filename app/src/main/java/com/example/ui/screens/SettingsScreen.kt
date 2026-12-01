@@ -455,7 +455,7 @@ fun SettingsScreen(
 
                     MirrorToggleRow(
                         title = "Mini janela automática ao sair do app",
-                        subtitle = "Mostra você na câmera em janela flutuante ao gravar e ir para outro app",
+                        subtitle = "Ativa apenas no modo Somente Câmera (evita câmera duplicada sobre a tela em Tela + Câmera)",
                         checked = config.autoPipWhenRecording,
                         onCheckedChange = onToggleAutoPip
                     )

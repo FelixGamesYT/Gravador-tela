@@ -4,7 +4,10 @@ import android.content.Context
 import androidx.test.core.app.ApplicationProvider
 import com.example.data.HardwareCapabilitiesInspector
 import com.example.data.SettingsRepository
+import com.example.model.CameraFramingMode
+import com.example.model.CaptureMode
 import com.example.model.CompositionMode
+import com.example.model.RecordingConfig
 import com.example.recording.RecordingSessionClock
 import com.example.recording.TrackPtsGuard
 import kotlinx.coroutines.flow.first
@@ -85,5 +88,16 @@ class CapabilitiesAndSettingsTest {
         assertFalse(loaded.backRecordingMirrored)
         assertEquals(1.45f, loaded.micGain, 1e-3f)
         assertEquals(0.75f, loaded.internalAudioGain, 1e-3f)
+    }
+
+    @Test
+    fun systemPipPolicyDisabledWheneverScreenIsCaptured() {
+        val defaultCfg = RecordingConfig()
+        assertEquals(CameraFramingMode.PRESERVE_ASPECT, defaultCfg.framingMode)
+
+        assertFalse(RecordingConfig(captureMode = CaptureMode.SCREEN, autoPipWhenRecording = true).shouldAllowSystemPip())
+        assertFalse(RecordingConfig(captureMode = CaptureMode.SCREEN_AND_CAMERA, autoPipWhenRecording = true).shouldAllowSystemPip())
+        assertTrue(RecordingConfig(captureMode = CaptureMode.CAMERA, autoPipWhenRecording = true).shouldAllowSystemPip())
+        assertFalse(RecordingConfig(captureMode = CaptureMode.CAMERA, autoPipWhenRecording = false).shouldAllowSystemPip())
     }
 }

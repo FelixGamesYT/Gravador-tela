@@ -14,7 +14,7 @@ import kotlin.math.sin
 
 class AudioTimelineMixerTest {
 
-    private val sampleRate = 44100
+    private val sampleRate = 48000
     private val nsPerFrame = 1_000_000_000.0 / sampleRate
 
     private fun generateSineStereo(
@@ -152,5 +152,27 @@ class AudioTimelineMixerTest {
         mixer.resetTimeline()
         assertFalse(mixer.hasCursor())
         assertFalse(mixer.micStream.hasData())
+    }
+
+    @Test
+    fun overlappingTimestampsTrimCleanlyWithoutCumulativeDrift() {
+        val mixer = AudioTimelineMixer(sampleRate = sampleRate, outputChannels = 2)
+        val baseTimeNs = 3_000_000_000L
+        val chunkFrames = 512
+        val chunkDurNs = (chunkFrames * nsPerFrame).roundToLong()
+
+        val c0 = generateSineStereo(440.0, 0.5f, 0, chunkFrames)
+        mixer.micStream.pushNormalizedStereo(c0, chunkFrames, baseTimeNs + chunkDurNs)
+
+        // Second chunk overlaps first chunk by 6ms (> 4ms jitterSnap): must NOT push end timestamp later!
+        val overlapNs = 6_000_000L
+        val overlapEndNs = baseTimeNs + (chunkDurNs * 2L) - overlapNs
+        val c1 = generateSineStereo(440.0, 0.5f, chunkFrames, chunkFrames)
+        mixer.micStream.pushNormalizedStereo(c1, chunkFrames, overlapEndNs)
+
+        assertTrue(
+            "Latest end timestamp must track real endTimestampNs without cumulative forward push",
+            abs(mixer.micStream.latestEndNs - overlapEndNs) <= 100_000L
+        )
     }
 }

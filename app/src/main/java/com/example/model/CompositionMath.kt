@@ -17,6 +17,18 @@ data class CompositionTransform(
 )
 
 /**
+ * Result of computing a PiP overlay box in OpenGL NDC [-1, 1] space and viewport pixel space.
+ */
+data class PipRectLayout(
+    val centerX: Float,
+    val centerY: Float,
+    val halfW: Float,
+    val halfH: Float,
+    val pxWidth: Int,
+    val pxHeight: Int
+)
+
+/**
  * Pure, deterministic composition, crop, aspect ratio, and matrix inspection math
  * shared across preview UI, OpenGL composition, and MediaCodec dimension selection.
  */
@@ -78,13 +90,10 @@ object CompositionMath {
                 val longEdge = config.resolution.width
                 val shortEdge = config.resolution.height
                 if (aspect >= 1f) {
-                    // Landscape or square aspect: anchor long dimension within preset bounds
                     val w = longEdge
                     val h = (longEdge / aspect).roundToInt()
                     w to h
                 } else {
-                    // Portrait aspect: anchor vertical height to preset's long edge when narrow,
-                    // keeping total pixel count comparable to the preset.
                     val h = longEdge
                     val w = (longEdge * aspect).roundToInt().coerceAtLeast(shortEdge.coerceAtMost(320))
                     w to h
@@ -92,7 +101,6 @@ object CompositionMath {
             }
         }
 
-        // Clamp down proportionally if encoder max width/height limits are smaller
         val capW = maxSupportedWidth.coerceAtLeast(320)
         val capH = maxSupportedHeight.coerceAtLeast(320)
         val clampScale = min(
@@ -132,22 +140,12 @@ object CompositionMath {
                 if (hasManualCrop) {
                     CompositionMode.CROP
                 } else {
-                    // Never stretch involuntarily and never crop opposite orientations automatically.
                     CompositionMode.PRESERVE
                 }
             }
         }
     }
 
-    /**
-     * Computes OpenGL NDC scale & translation for drawing a source quad (srcW x srcH)
-     * into a target frame (targetW x targetH) using the selected CompositionMode.
-     *
-     * - STRETCH: preserves original StretchCast full-frame independent X/Y deformation (scale=1,1, translate=0,0).
-     * - PRESERVE / ORIGINAL: scales down smaller axis so 100% of content is visible, centered with black bars if needed.
-     * - CROP: scales UP overflowing axis (>= 1.0) * cropZoom so viewport is 100% filled with no distortion,
-     *   and clamps pan offsets within the overflow bounds so black bars never leak into the frame.
-     */
     fun computeTransform(
         mode: CompositionMode,
         srcW: Int,
@@ -192,10 +190,8 @@ object CompositionMath {
                 var scaleX = 1f
                 var scaleY = 1f
                 if (srcAspect > vpAspect) {
-                    // Source is wider than viewport: fit height (=1), expand width (>1) to crop left/right
                     scaleX = srcAspect / vpAspect
                 } else if (srcAspect < vpAspect) {
-                    // Source is taller than viewport: fit width (=1), expand height (>1) to crop top/bottom
                     scaleY = vpAspect / srcAspect
                 }
                 scaleX *= zoom
@@ -208,6 +204,64 @@ object CompositionMath {
             }
             CompositionMode.AUTO -> CompositionTransform(1f, 1f, 0f, 0f, CompositionMode.PRESERVE)
         }
+    }
+
+    /**
+     * Computes PiP box placement and pixel dimensions inside [vpWidth] x [vpHeight].
+     * When [framingMode] is PRESERVE_ASPECT or AUTO, the PiP quad matches [camWidth] / [camHeight]
+     * in pixel space so faces inside the PiP never distort even when the background screen stretches.
+     */
+    fun computePipLayout(
+        vpWidth: Int,
+        vpHeight: Int,
+        camWidth: Int,
+        camHeight: Int,
+        corner: PipCorner,
+        sizePercent: Int,
+        framingMode: CameraFramingMode
+    ): PipRectLayout {
+        val safeVpW = vpWidth.coerceAtLeast(16)
+        val safeVpH = vpHeight.coerceAtLeast(16)
+        val scale = sizePercent.coerceIn(20, 42) / 100f
+        val marginX = 0.045f
+        val marginY = 0.06f
+
+        val (halfW, halfH) = if (framingMode == CameraFramingMode.STRETCH_FILL || camWidth <= 0 || camHeight <= 0) {
+            scale to scale
+        } else {
+            val camAspect = (camWidth.toFloat() / camHeight.toFloat()).coerceIn(0.25f, 4.0f)
+            val refLongPx = min(safeVpW, safeVpH).toFloat() * scale * 1.45f
+            val (rawPxW, rawPxH) = if (camAspect >= 1f) {
+                refLongPx to (refLongPx / camAspect)
+            } else {
+                (refLongPx * camAspect) to refLongPx
+            }
+            val fit = min(
+                1f,
+                min((safeVpW * 0.42f) / rawPxW, (safeVpH * 0.48f) / rawPxH)
+            )
+            val clampedPxW = (rawPxW * fit).coerceAtLeast(16f)
+            val clampedPxH = (rawPxH * fit).coerceAtLeast(16f)
+            (clampedPxW / safeVpW.toFloat()) to (clampedPxH / safeVpH.toFloat())
+        }
+
+        val centerX = when (corner) {
+            PipCorner.BOTTOM_RIGHT, PipCorner.TOP_RIGHT -> 1f - marginX - halfW
+            PipCorner.BOTTOM_LEFT, PipCorner.TOP_LEFT -> -1f + marginX + halfW
+        }
+        val centerY = when (corner) {
+            PipCorner.BOTTOM_RIGHT, PipCorner.BOTTOM_LEFT -> -1f + marginY + halfH
+            PipCorner.TOP_RIGHT, PipCorner.TOP_LEFT -> 1f - marginY - halfH
+        }
+
+        return PipRectLayout(
+            centerX = centerX,
+            centerY = centerY,
+            halfW = halfW,
+            halfH = halfH,
+            pxWidth = (halfW * safeVpW).roundToInt().coerceAtLeast(16),
+            pxHeight = (halfH * safeVpH).roundToInt().coerceAtLeast(16)
+        )
     }
 
     /**
@@ -224,9 +278,14 @@ object CompositionMath {
 
     /**
      * Builds the 4x4 column-major OpenGL texture matrix for CameraX SurfaceTexture frames.
-     * Ensures sensor rotation is applied strictly ONCE (respecting hasCameraTransform),
-     * neutralizes any HAL-injected mirror via determinant check, and applies independent
-     * preview/recording mirroring and optional PiP aspect-preserving crop.
+     *
+     * Snaps [stMatrix]'s 2D linear transform to its nearest D4 signed-permutation matrix R_st
+     * and cancels it via stMatrix * inv(R_st), leaving only buffer stride/crop offsets intact.
+     * Then applies the exact desired inverse CW rotation ([rotationDegrees] + [manualRotationDegrees]),
+     * independent display-space horizontal mirror ([wantMirror]), and optional aspect-preserving crop.
+     *
+     * This eliminates upside-down front cameras, 90/270 HAL transform discrepancies, and rotation/mirror
+     * non-commutativity bugs across all 4 display orientations.
      */
     fun computeCameraTexMatrix(
         outMatrix: FloatArray,
@@ -241,20 +300,10 @@ object CompositionMath {
         camOrientedWidth: Int,
         camOrientedHeight: Int,
         targetWidth: Int,
-        targetHeight: Int
+        targetHeight: Int,
+        isMirroring: Boolean = false
     ) {
-        val halMirrored = isSurfaceTextureMirrored(stMatrix)
-        val rawRot = if (hasCameraTransform) {
-            // SurfaceTexture.getTransformMatrix already rotated sensor -> natural ROTATION_0.
-            // Only apply post-natural display rotation + user manual CW rotation.
-            -targetRotationDegrees + manualRotationDegrees
-        } else {
-            // Producer did not transform the buffer; rotationDegrees maps sensor -> targetRotation.
-            rotationDegrees + manualRotationDegrees
-        }
-        val texRotateDeg = normalizeDegrees(rawRot)
-
-        // Effective oriented camera dimensions accounting for manual rotation
+        val totalCwRot = normalizeDegrees(rotationDegrees + manualRotationDegrees)
         val manualSwaps = normalizeDegrees(manualRotationDegrees) == 90 || normalizeDegrees(manualRotationDegrees) == 270
         val effCamW = if (manualSwaps) camOrientedHeight else camOrientedWidth
         val effCamH = if (manualSwaps) camOrientedWidth else camOrientedHeight
@@ -275,19 +324,68 @@ object CompositionMath {
             }
         }
 
-        // Compose linear 2D affine transforms around (0.5, 0.5):
-        // p_nat = M_undoHalMirror * M_rotate(texRotateDeg) * M_userMirror * M_crop * aTexCoord
-        val mCrop = matCropCentered(scaleU, scaleV)
-        val mUserMirror = if (wantMirror) matFlipXCentered() else matIdentity()
-        val mRot = matRotateCentered(texRotateDeg)
-        val mUndoHal = if (halMirrored) matFlipXCentered() else matIdentity()
+        // Preserve buffer crop/stride in stMatrix while neutralizing any HAL D4 orientation/flip:
+        // stMatrix = C_buf * R_st  =>  stMatrix * inv(R_st) = C_buf
+        val (rSt, invRSt) = decomposeD4AndInverse(stMatrix)
+        val cBuf = matMul(stMatrix, invRSt)
 
-        val t1 = matMul(mUserMirror, mCrop)
-        val t2 = matMul(mRot, t1)
-        val t3 = matMul(mUndoHal, t2)
-        val combined = matMul(stMatrix, t3)
+        // Display coordinates: (x_d, y_d) = (wantMirror ? 1-u : u, 1-v)
+        val mDisp = if (wantMirror) {
+            matLinear2x2Centered(-1f, 0f, 0f, -1f)
+        } else {
+            matLinear2x2Centered(1f, 0f, 0f, -1f)
+        }
+
+        // Map display (x_d, y_d) -> unrotated top-down buffer (x_buf, y_buf) for CW rotation totalCwRot
+        val mInvRot = when (totalCwRot) {
+            90 -> matLinear2x2Centered(0f, 1f, -1f, 0f)   // (x_d, y_d) -> (y_d, 1 - x_d)
+            180 -> matLinear2x2Centered(-1f, 0f, 0f, -1f) // (x_d, y_d) -> (1 - x_d, 1 - y_d)
+            270 -> matLinear2x2Centered(0f, -1f, 1f, 0f)  // (x_d, y_d) -> (1 - y_d, x_d)
+            else -> matIdentity()                         // 0°: (x_d, y_d) -> (x_d, y_d)
+        }
+
+        val mCrop = matCropCentered(scaleU, scaleV)
+        // Order: mCrop -> mDisp -> mInvRot -> cBuf
+        val desiredBuffer = matMul(mInvRot, matMul(mDisp, mCrop))
+        val combined = matMul(cBuf, desiredBuffer)
         System.arraycopy(combined, 0, outMatrix, 0, 16)
     }
+
+    private fun decomposeD4AndInverse(stMatrix: FloatArray): Pair<FloatArray, FloatArray> {
+        if (stMatrix.size < 6) return matIdentity() to matIdentity()
+        val a = stMatrix[0]
+        val b = stMatrix[4]
+        val c = stMatrix[1]
+        val d = stMatrix[5]
+
+        val diagMag = abs(a) + abs(d)
+        val antiMag = abs(b) + abs(c)
+        if (diagMag < 1e-4f && antiMag < 1e-4f) {
+            return matIdentity() to matIdentity()
+        }
+
+        val (m00, m01, m10, m11) = if (diagMag >= antiMag) {
+            Quad(
+                if (a >= 0f) 1f else -1f,
+                0f,
+                0f,
+                if (d >= 0f) 1f else -1f
+            )
+        } else {
+            Quad(
+                0f,
+                if (b >= 0f) 1f else -1f,
+                if (c >= 0f) 1f else -1f,
+                0f
+            )
+        }
+        val rSt = matLinear2x2Centered(m00, m01, m10, m11)
+        // Orthogonal signed permutation inverse == transpose
+        val invRSt = matLinear2x2Centered(m00, m10, m01, m11)
+        return rSt to invRSt
+    }
+
+    private data class Quad(val m00: Float, val m01: Float, val m10: Float, val m11: Float)
 
     private fun matIdentity(): FloatArray = floatArrayOf(
         1f, 0f, 0f, 0f,
@@ -296,38 +394,23 @@ object CompositionMath {
         0f, 0f, 0f, 1f
     )
 
+    private fun matLinear2x2Centered(m00: Float, m01: Float, m10: Float, m11: Float): FloatArray {
+        val tx = 0.5f - 0.5f * (m00 + m01)
+        val ty = 0.5f - 0.5f * (m10 + m11)
+        return floatArrayOf(
+            m00, m10, 0f, 0f,
+            m01, m11, 0f, 0f,
+            0f, 0f, 1f, 0f,
+            tx, ty, 0f, 1f
+        )
+    }
+
     private fun matCropCentered(su: Float, sv: Float): FloatArray {
         val tx = 0.5f * (1f - su)
         val ty = 0.5f * (1f - sv)
         return floatArrayOf(
             su, 0f, 0f, 0f,
             0f, sv, 0f, 0f,
-            0f, 0f, 1f, 0f,
-            tx, ty, 0f, 1f
-        )
-    }
-
-    private fun matFlipXCentered(): FloatArray = floatArrayOf(
-        -1f, 0f, 0f, 0f,
-        0f, 1f, 0f, 0f,
-        0f, 0f, 1f, 0f,
-        1f, 0f, 0f, 1f
-    )
-
-    private fun matRotateCentered(deg: Int): FloatArray {
-        val norm = normalizeDegrees(deg)
-        val (cosA, sinA) = when (norm) {
-            90 -> 0f to 1f
-            180 -> -1f to 0f
-            270 -> 0f to -1f
-            else -> 1f to 0f
-        }
-        // T(0.5, 0.5) * R(deg) * T(-0.5, -0.5)
-        val tx = 0.5f - 0.5f * cosA + 0.5f * sinA
-        val ty = 0.5f - 0.5f * sinA - 0.5f * cosA
-        return floatArrayOf(
-            cosA, sinA, 0f, 0f,
-            -sinA, cosA, 0f, 0f,
             0f, 0f, 1f, 0f,
             tx, ty, 0f, 1f
         )

@@ -97,14 +97,43 @@ class AudioTimelineMixer(
             val rawStartNs = endTimestampNs - durationNs
 
             synchronized(lock) {
-                val effectiveStartNs = when {
-                    lastChunkEndNs == Long.MIN_VALUE -> rawStartNs
-                    abs(rawStartNs - lastChunkEndNs) <= jitterSnapNs -> lastChunkEndNs
-                    rawStartNs < lastChunkEndNs -> lastChunkEndNs
-                    else -> rawStartNs
+                var srcStartFrame = 0
+                val effectiveStartNs: Long
+                val effectiveFrames: Int
+                val samplesToStore: FloatArray
+
+                when {
+                    lastChunkEndNs == Long.MIN_VALUE -> {
+                        effectiveStartNs = rawStartNs
+                        effectiveFrames = frameCount
+                        samplesToStore = stereoSamples
+                    }
+                    abs(rawStartNs - lastChunkEndNs) <= jitterSnapNs -> {
+                        effectiveStartNs = lastChunkEndNs
+                        effectiveFrames = frameCount
+                        samplesToStore = stereoSamples
+                    }
+                    rawStartNs < lastChunkEndNs -> {
+                        val overlapNs = lastChunkEndNs - rawStartNs
+                        srcStartFrame = (overlapNs / nsPerFrame).roundToInt()
+                        if (srcStartFrame >= frameCount) {
+                            lastActivityWallNs = wallNowNs
+                            return
+                        }
+                        effectiveStartNs = lastChunkEndNs
+                        effectiveFrames = frameCount - srcStartFrame
+                        samplesToStore = stereoSamples.copyOfRange(srcStartFrame * 2, frameCount * 2)
+                    }
+                    else -> {
+                        effectiveStartNs = rawStartNs
+                        effectiveFrames = frameCount
+                        samplesToStore = stereoSamples
+                    }
                 }
-                val effectiveEndNs = effectiveStartNs + durationNs
-                chunks.addLast(Chunk(effectiveStartNs, frameCount, effectiveEndNs, stereoSamples))
+
+                val effectiveDurationNs = (effectiveFrames * nsPerFrame).roundToLong()
+                val effectiveEndNs = effectiveStartNs + effectiveDurationNs
+                chunks.addLast(Chunk(effectiveStartNs, effectiveFrames, effectiveEndNs, samplesToStore))
                 if (firstChunkStartNs == Long.MIN_VALUE) {
                     firstChunkStartNs = effectiveStartNs
                 }
@@ -123,6 +152,7 @@ class AudioTimelineMixer(
 
         /**
          * Samples stereo frames aligned to [targetStartNs, targetStartNs + frameCount * nsPerFrame).
+         * Interpolates smoothly across contiguous chunk boundaries to eliminate boundary discontinuities.
          * Returns the number of output frames that overlapped actual captured chunks.
          */
         fun sampleWindow(
@@ -136,7 +166,6 @@ class AudioTimelineMixer(
             synchronized(lock) {
                 if (chunks.isEmpty()) return 0
 
-                // Drop chunks strictly older than targetStartNs (leaving a 1-frame margin for interpolation)
                 while (chunks.size > 1 && chunks.first().endNs <= targetStartNs - 2_000_000L) {
                     chunks.removeFirst()
                 }
@@ -154,12 +183,24 @@ class AudioTimelineMixer(
                     val posFloat = (tNs - c.startNs) / nsPerFrame
                     val idx0 = posFloat.toInt().coerceIn(0, c.frameCount - 1)
                     val frac = (posFloat - idx0).toFloat().coerceIn(0f, 1f)
-                    val idx1 = (idx0 + 1).coerceAtMost(c.frameCount - 1)
 
                     val l0 = c.stereoSamples[idx0 * 2]
                     val r0 = c.stereoSamples[idx0 * 2 + 1]
-                    val l1 = c.stereoSamples[idx1 * 2]
-                    val r1 = c.stereoSamples[idx1 * 2 + 1]
+                    val l1: Float
+                    val r1: Float
+                    if (idx0 + 1 < c.frameCount) {
+                        l1 = c.stereoSamples[(idx0 + 1) * 2]
+                        r1 = c.stereoSamples[(idx0 + 1) * 2 + 1]
+                    } else if (chunkIdx + 1 < chunks.size &&
+                        abs(chunks[chunkIdx + 1].startNs - c.endNs) <= nsPerFrame.roundToLong() * 2L
+                    ) {
+                        val nextC = chunks[chunkIdx + 1]
+                        l1 = nextC.stereoSamples[0]
+                        r1 = nextC.stereoSamples[1]
+                    } else {
+                        l1 = l0
+                        r1 = r0
+                    }
 
                     outStereo[i * 2] = l0 + (l1 - l0) * frac
                     outStereo[i * 2 + 1] = r0 + (r1 - r0) * frac

@@ -8,6 +8,7 @@ import android.view.Display
 import android.view.Surface
 import androidx.camera.core.Camera
 import androidx.camera.core.CameraSelector
+import androidx.camera.core.MirrorMode
 import androidx.camera.core.Preview
 import androidx.camera.core.resolutionselector.AspectRatioStrategy
 import androidx.camera.core.resolutionselector.ResolutionSelector
@@ -19,6 +20,7 @@ import androidx.lifecycle.LifecycleRegistry
 import com.example.logging.AppLogger
 import com.example.model.CameraLens
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 
 private class ServiceCameraLifecycleOwner : LifecycleOwner {
@@ -56,6 +58,7 @@ class CameraXController(
 
     private val operationGeneration = AtomicLong(0L)
     private val bindGeneration = AtomicLong(0L)
+    private val isReleased = AtomicBoolean(false)
 
     private var cameraProvider: ProcessCameraProvider? = null
     private var previewUseCase: Preview? = null
@@ -79,10 +82,11 @@ class CameraXController(
     }
 
     fun startCamera(lens: CameraLens) {
+        if (isReleased.get()) return
         requestedLens = lens
         val opGen = operationGeneration.incrementAndGet()
         mainHandler.post {
-            if (opGen != operationGeneration.get()) return@post
+            if (isReleased.get() || opGen != operationGeneration.get()) return@post
             if (isBound && boundLens == lens && activeCamera != null) {
                 lifecycleOwner.moveToResumed()
                 return@post
@@ -180,6 +184,7 @@ class CameraXController(
             val preview = Preview.Builder()
                 .setResolutionSelector(resolutionSelector)
                 .setTargetRotation(targetRot)
+                .setMirrorMode(MirrorMode.MIRROR_MODE_OFF)
                 .build()
 
             preview.setSurfaceProvider(cameraExecutor) { request ->
@@ -206,8 +211,9 @@ class CameraXController(
                 }
 
                 cameraSt.setDefaultBufferSize(resolution.width, resolution.height)
+                var loggedFirstInfo = false
                 request.setTransformationInfoListener(cameraExecutor) { info ->
-                    if (currentBindGen != bindGeneration.get()) return@setTransformationInfoListener
+                    if (isReleased.get() || currentBindGen != bindGeneration.get()) return@setTransformationInfoListener
                     val activeCrop = info.cropRect
                     val rawW = if (!activeCrop.isEmpty) activeCrop.width() else resolution.width
                     val rawH = if (!activeCrop.isEmpty) activeCrop.height() else resolution.height
@@ -215,6 +221,15 @@ class CameraXController(
                     val orientedW = if (isRotated) rawH else rawW
                     val orientedH = if (isRotated) rawW else rawH
                     val targetDeg = surfaceRotationToDegrees(info.targetRotation)
+
+                    if (!loggedFirstInfo) {
+                        loggedFirstInfo = true
+                        val sensorRot = runCatching { activeCamera?.cameraInfo?.sensorRotationDegrees }.getOrNull()
+                        AppLogger.i(
+                            tag,
+                            "TransformInfo[$lens]: buf=${resolution.width}x${resolution.height}, crop=${rawW}x${rawH}, out=${orientedW}x${orientedH}, rotDeg=${info.rotationDegrees}, targetRot=${targetDeg}°, sensorRot=${sensorRot}°, hasCamXform=${info.hasCameraTransform()}, isMirroring=${info.isMirroring}"
+                        )
+                    }
 
                     glEngine.setCameraTransform(
                         generation = currentBindGen,
@@ -277,6 +292,7 @@ class CameraXController(
     }
 
     fun release() {
+        isReleased.set(true)
         operationGeneration.incrementAndGet()
         bindGeneration.incrementAndGet()
         mainHandler.post {

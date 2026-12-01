@@ -134,7 +134,7 @@ class CompositionMathTest {
 
     @Test
     fun cameraMatrixHandlesRotationOnceMirrorIndependenceAndHalDeterminant() {
-        // Typical Android Y-flipped identity SurfaceTexture matrix (det = -1, NOT HAL-mirrored)
+        // Verify D4 self-healing across normal, HAL-mirrored, and broken 0x05 SurfaceTexture matrices
         val normalSt = floatArrayOf(
             1f, 0f, 0f, 0f,
             0f, -1f, 0f, 0f,
@@ -143,7 +143,6 @@ class CompositionMathTest {
         )
         assertFalse(CompositionMath.isSurfaceTextureMirrored(normalSt))
 
-        // HAL-mirrored front camera SurfaceTexture (X also flipped -> det = +1)
         val halMirroredSt = floatArrayOf(
             -1f, 0f, 0f, 0f,
             0f, -1f, 0f, 0f,
@@ -152,11 +151,19 @@ class CompositionMathTest {
         )
         assertTrue(CompositionMath.isSurfaceTextureMirrored(halMirroredSt))
 
+        // Broken OEM HAL matrix with transposed/flipped orientation (det = +1)
+        val broken05St = floatArrayOf(
+            0f, -1f, 0f, 0f,
+            1f, 0f, 0f, 0f,
+            0f, 0f, 1f, 0f,
+            0f, 1f, 0f, 1f
+        )
+
         val outPreview = FloatArray(16)
         val outRecording = FloatArray(16)
+        val outBrokenRec = FloatArray(16)
 
-        // Front camera in portrait display (ROTATION_0, hasCameraTransform=true):
-        // Preview wants mirror=true (re-mirrored), Recording wants mirror=false (unmirrored!)
+        // Front camera in portrait display (ROTATION_0 => rotationDegrees = 270)
         CompositionMath.computeCameraTexMatrix(
             outMatrix = outPreview,
             stMatrix = halMirroredSt,
@@ -166,11 +173,11 @@ class CompositionMathTest {
             manualRotationDegrees = 0,
             wantMirror = true,
             applyFramingCrop = false,
-            framingMode = CameraFramingMode.STRETCH_FILL,
-            camOrientedWidth = 1080,
-            camOrientedHeight = 1920,
-            targetWidth = 1080,
-            targetHeight = 1920
+            framingMode = CameraFramingMode.PRESERVE_ASPECT,
+            camOrientedWidth = 720,
+            camOrientedHeight = 1280,
+            targetWidth = 720,
+            targetHeight = 1280
         )
         CompositionMath.computeCameraTexMatrix(
             outMatrix = outRecording,
@@ -181,37 +188,94 @@ class CompositionMathTest {
             manualRotationDegrees = 0,
             wantMirror = false,
             applyFramingCrop = false,
-            framingMode = CameraFramingMode.STRETCH_FILL,
-            camOrientedWidth = 1080,
-            camOrientedHeight = 1920,
-            targetWidth = 1080,
-            targetHeight = 1920
+            framingMode = CameraFramingMode.PRESERVE_ASPECT,
+            camOrientedWidth = 720,
+            camOrientedHeight = 1280,
+            targetWidth = 720,
+            targetHeight = 1280
         )
-
-        // At u=0.2, v=0.5, preview and recording X coordinates must be opposite reflections around 0.5
-        val (prevU, prevV) = transformTexCoord(outPreview, 0.2f, 0.5f)
-        val (recU, recV) = transformTexCoord(outRecording, 0.2f, 0.5f)
-        assertTrue("Preview and recording mirror must reflect X axis", abs((prevU + recU) - 1.0f) < 1e-4f)
-        assertEquals(prevV, recV, 1e-4f)
-
-        // When hasCameraTransform=false and rotationDegrees=90, rotation must be applied cleanly (u,v swapped)
-        val outNoHalXform = FloatArray(16)
         CompositionMath.computeCameraTexMatrix(
-            outMatrix = outNoHalXform,
-            stMatrix = normalSt,
-            rotationDegrees = 90,
+            outMatrix = outBrokenRec,
+            stMatrix = broken05St,
+            rotationDegrees = 270,
             targetRotationDegrees = 0,
-            hasCameraTransform = false,
+            hasCameraTransform = true,
             manualRotationDegrees = 0,
             wantMirror = false,
             applyFramingCrop = false,
-            framingMode = CameraFramingMode.STRETCH_FILL,
-            camOrientedWidth = 1080,
-            camOrientedHeight = 1920,
-            targetWidth = 1080,
-            targetHeight = 1920
+            framingMode = CameraFramingMode.PRESERVE_ASPECT,
+            camOrientedWidth = 720,
+            camOrientedHeight = 1280,
+            targetWidth = 720,
+            targetHeight = 1280
         )
-        val (ru, rv) = transformTexCoord(outNoHalXform, 0.1f, 0.2f)
-        assertTrue("90deg rotation must permute corner away from identity", abs(ru - 0.1f) > 0.05f || abs(rv - 0.8f) > 0.05f)
+
+        // Unmirrored Portrait Front Top-Left (u=0, v=1) -> Buffer Top-Right (1, 0) regardless of HAL stMatrix
+        val (recTlU, recTlV) = transformTexCoord(outRecording, 0f, 1f)
+        assertEquals(1f, recTlU, 1e-4f)
+        assertEquals(0f, recTlV, 1e-4f)
+
+        val (brkTlU, brkTlV) = transformTexCoord(outBrokenRec, 0f, 1f)
+        assertEquals(1f, brkTlU, 1e-4f)
+        assertEquals(0f, brkTlV, 1e-4f)
+
+        // Mirrored Portrait Front Top-Left (u=0, v=1) reflects display X (buffer V) -> (1, 1), keeping head on top (u=1)
+        val (prevTlU, prevTlV) = transformTexCoord(outPreview, 0f, 1f)
+        assertEquals(1f, prevTlU, 1e-4f)
+        assertEquals(1f, prevTlV, 1e-4f)
+
+        // Back camera in portrait (rotationDegrees=90): Top-Left (0, 1) -> Buffer Bottom-Left (0, 1), Top-Right (1, 1) -> (0, 0)
+        val outBackPortrait = FloatArray(16)
+        CompositionMath.computeCameraTexMatrix(
+            outMatrix = outBackPortrait,
+            stMatrix = normalSt,
+            rotationDegrees = 90,
+            targetRotationDegrees = 0,
+            hasCameraTransform = true,
+            manualRotationDegrees = 0,
+            wantMirror = false,
+            applyFramingCrop = false,
+            framingMode = CameraFramingMode.PRESERVE_ASPECT,
+            camOrientedWidth = 720,
+            camOrientedHeight = 1280,
+            targetWidth = 720,
+            targetHeight = 1280
+        )
+        val (bTlU, bTlV) = transformTexCoord(outBackPortrait, 0f, 1f)
+        val (bTrU, bTrV) = transformTexCoord(outBackPortrait, 1f, 1f)
+        assertEquals(0f, bTlU, 1e-4f)
+        assertEquals(1f, bTlV, 1e-4f)
+        assertEquals(0f, bTrU, 1e-4f)
+        assertEquals(0f, bTrV, 1e-4f)
+    }
+
+    @Test
+    fun pipLayoutPreservesCameraAspectRatioWhileScreenStretches() {
+        val pip = CompositionMath.computePipLayout(
+            vpWidth = 1920,
+            vpHeight = 1080,
+            camWidth = 720,
+            camHeight = 1280,
+            corner = com.example.model.PipCorner.BOTTOM_RIGHT,
+            sizePercent = 28,
+            framingMode = CameraFramingMode.PRESERVE_ASPECT
+        )
+        val pipAspect = pip.pxWidth.toFloat() / pip.pxHeight.toFloat()
+        assertEquals(9f / 16f, pipAspect, 0.02f)
+        assertTrue(pip.centerX > 0f)
+        assertTrue(pip.centerY < 0f)
+
+        val stretchPip = CompositionMath.computePipLayout(
+            vpWidth = 1920,
+            vpHeight = 1080,
+            camWidth = 720,
+            camHeight = 1280,
+            corner = com.example.model.PipCorner.TOP_LEFT,
+            sizePercent = 28,
+            framingMode = CameraFramingMode.STRETCH_FILL
+        )
+        assertEquals(stretchPip.halfW, stretchPip.halfH, 1e-4f)
+        assertTrue(stretchPip.centerX < 0f)
+        assertTrue(stretchPip.centerY > 0f)
     }
 }

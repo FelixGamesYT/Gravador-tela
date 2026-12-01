@@ -117,7 +117,7 @@ data class RecordingConfig(
     val cropOffsetX: Float = 0f,
     val cropOffsetY: Float = 0f,
     val cropZoom: Float = 1f,
-    val framingMode: CameraFramingMode = CameraFramingMode.STRETCH_FILL,
+    val framingMode: CameraFramingMode = CameraFramingMode.PRESERVE_ASPECT,
     val mirrorMode: CameraMirrorMode = CameraMirrorMode.AUTO,
     val cameraManualRotation: Int = 0,
     val previewMirrorMode: CameraMirrorMode = CameraMirrorMode.AUTO,
@@ -136,6 +136,13 @@ data class RecordingConfig(
     val pipCorner: PipCorner = PipCorner.BOTTOM_RIGHT,
     val pipSizePercent: Int = 28
 ) {
+    /**
+     * System Picture-in-Picture is only safe when MediaProjection screen capture is NOT active;
+     * in SCREEN_AND_CAMERA, System PiP would float on top of the OpenGL PiP and capture the camera twice.
+     */
+    fun shouldAllowSystemPip(): Boolean =
+        captureMode == CaptureMode.CAMERA && autoPipWhenRecording
+
     fun isMirroredFor(lens: CameraLens, isForPreview: Boolean): Boolean {
         return when (lens) {
             CameraLens.FRONT -> if (isForPreview) frontPreviewMirrored else frontRecordingMirrored

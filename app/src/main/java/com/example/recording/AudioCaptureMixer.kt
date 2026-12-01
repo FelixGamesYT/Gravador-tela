@@ -1,33 +1,40 @@
 package com.example.recording
 
 import android.annotation.SuppressLint
+import android.content.Context
 import android.media.AudioAttributes
 import android.media.AudioFormat
+import android.media.AudioManager
 import android.media.AudioPlaybackCaptureConfiguration
 import android.media.AudioRecord
-import android.media.AudioTimestamp
 import android.media.MediaCodec
 import android.media.MediaCodecInfo
 import android.media.MediaFormat
 import android.media.MediaRecorder
 import android.media.projection.MediaProjection
 import android.os.Build
+import android.os.Process
 import com.example.logging.AppLogger
 import com.example.model.AudioSourceOption
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.abs
+import kotlin.math.roundToLong
 
 /**
  * Independent multi-threaded audio capture, timestamp-aligned mixing, and AAC encoder pipeline.
  *
- * - Microphone and internal AudioPlaybackCapture each run on dedicated capture threads.
- * - Both sources query hardware [AudioTimestamp] (TIMEBASE_MONOTONIC) with sanity fallback,
- *   aligning streams in [AudioTimelineMixer] before mixing.
- * - Presentation timestamps are anchored to the shared [RecordingSessionClock] used by video.
+ * - Dynamically negotiates native mixer sample rate (48 kHz preferred, 44.1 kHz fallback).
+ * - Microphone and internal AudioPlaybackCapture run at THREAD_PRIORITY_AUDIO on independent threads.
+ * - Symmetric read-arrival PLL keeps Mic and Internal locked on a shared CLOCK_MONOTONIC timebase
+ *   without OEM AudioTimestamp pipeline-offset echo.
+ * - Discards startup preamp transients, strips microphone DC offset, and applies 5ms edge ramps
+ *   at start/resume to eliminate 00:00 clicks and boundary crackle.
  */
 class AudioCaptureMixer(
+    private val context: Context,
     private val audioOption: AudioSourceOption,
     private val mediaProjection: MediaProjection?,
     initialMuxerCoordinator: MediaMuxerCoordinator? = null,
@@ -40,11 +47,13 @@ class AudioCaptureMixer(
     private val tag = "AudioCaptureMixer"
     @Volatile
     private var muxerCoordinator: MediaMuxerCoordinator? = initialMuxerCoordinator
-    private val sampleRate = 44100
+
+    val sampleRate: Int = resolveNativeSampleRate(context)
     private val outputChannelCount = 2
     private val audioEncoding = AudioFormat.ENCODING_PCM_16BIT
     private val bitRate = 128_000
     private val mixChunkFrames = 1024
+    private val fadeDurationFrames = (sampleRate / 200).coerceAtLeast(128) // ~5 ms
 
     private val timelineMixer = AudioTimelineMixer(
         sampleRate = sampleRate,
@@ -67,7 +76,10 @@ class AudioCaptureMixer(
     private val isRunning = AtomicBoolean(false)
     private val isPaused = AtomicBoolean(false)
     private val stopRequested = AtomicBoolean(false)
+    private val resumeGeneration = AtomicInteger(0)
 
+    private var ptsAnchorUs = -1L
+    private var totalEncodedFrames = 0L
     private var lastPtsUs = -1L
     private var lastLevelEmitMs = 0L
 
@@ -177,7 +189,10 @@ class AudioCaptureMixer(
         timelineMixer.resetTimeline()
         isRunning.set(true)
         stopRequested.set(false)
+        ptsAnchorUs = -1L
+        totalEncodedFrames = 0L
         lastPtsUs = -1L
+        resumeGeneration.set(0)
 
         drainThread = Thread({ drainLoop() }, "AudioDrainThread").apply { start() }
         if (micRecord != null) {
@@ -186,6 +201,7 @@ class AudioCaptureMixer(
                     record = micRecord!!,
                     channels = micChannels,
                     stream = timelineMixer.micStream,
+                    isMicSource = true,
                     sourceLabel = "Microfone"
                 )
             }, "MicCaptureThread").apply { start() }
@@ -196,6 +212,7 @@ class AudioCaptureMixer(
                     record = internalRecord!!,
                     channels = internalChannels,
                     stream = timelineMixer.internalStream,
+                    isMicSource = false,
                     sourceLabel = "Áudio Interno"
                 )
             }, "InternalAudioCaptureThread").apply { start() }
@@ -204,7 +221,7 @@ class AudioCaptureMixer(
 
         AppLogger.i(
             tag,
-            "Áudio iniciado: opção=${audioOption.name}, mic=${micRecord != null}(${micChannels}ch, gain=${timelineMixer.activeMicGain}), interno=${internalRecord != null}(${internalChannels}ch, gain=${timelineMixer.activeInternalGain})"
+            "Áudio iniciado (${sampleRate}Hz): opção=${audioOption.name}, mic=${micRecord != null}(${micChannels}ch, gain=${timelineMixer.activeMicGain}), interno=${internalRecord != null}(${internalChannels}ch, gain=${timelineMixer.activeInternalGain})"
         )
     }
 
@@ -283,8 +300,10 @@ class AudioCaptureMixer(
         if (paused) {
             onAudioLevel(0f)
         } else if (wasPaused && !paused) {
-            // Reset buffered pre-pause timestamps cleanly on resume so no gap spike occurs
             timelineMixer.resetTimeline()
+            ptsAnchorUs = -1L
+            totalEncodedFrames = 0L
+            resumeGeneration.incrementAndGet()
         }
     }
 
@@ -292,12 +311,34 @@ class AudioCaptureMixer(
         record: AudioRecord,
         channels: Int,
         stream: AudioTimelineMixer.TimestampedStream,
+        isMicSource: Boolean,
         sourceLabel: String
     ) {
+        runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_AUDIO) }
+
         val readFrames = 512
         val readBuf = ShortArray(readFrames * channels)
-        val audioTimestamp = AudioTimestamp()
-        var totalFramesRead = 0L
+        val nsPerFrame = 1_000_000_000.0 / sampleRate
+
+        // Flush any stale audio pre-buffered during setup before capture loops launched
+        val flushBuf = ShortArray(readFrames * channels)
+        for (i in 0 until 8) {
+            val flushed = record.read(flushBuf, 0, flushBuf.size, AudioRecord.READ_NON_BLOCKING)
+            if (flushed <= 0) break
+        }
+
+        // First-order DC-blocker state per channel (removes mic preamp DC step / click)
+        val dcPrevX = FloatArray(channels)
+        val dcPrevY = FloatArray(channels)
+
+        // Discard initial ~16ms turn-on transient on mic and ramp 5ms fade-in cleanly
+        var discardFramesRemaining = if (isMicSource) (sampleRate / 60) else 0
+        var fadeFramesRemaining = fadeDurationFrames
+        var fadeFrameProgress = 0
+        var seenResumeGen = resumeGeneration.get()
+
+        // Smoothed PLL read-arrival clock (keeps Mic & Internal locked on CLOCK_MONOTONIC)
+        var pllEndNs = Long.MIN_VALUE
 
         while (isRunning.get() && !stopRequested.get()) {
             val readShorts = record.read(readBuf, 0, readBuf.size, AudioRecord.READ_BLOCKING)
@@ -310,47 +351,89 @@ class AudioCaptureMixer(
             if (readShorts == 0) continue
 
             val framesJustRead = readShorts / channels
-            totalFramesRead += framesJustRead
+            if (framesJustRead <= 0) continue
             val nowNs = System.nanoTime()
 
             if (isPaused.get()) {
-                // Keep hardware ring drained during pause, do not feed mixer
+                pllEndNs = Long.MIN_VALUE
                 continue
             }
 
-            val endTimestampNs = resolveCaptureEndNs(record, audioTimestamp, totalFramesRead, nowNs)
-            stream.pushPcm16(
-                samples = readBuf,
-                sampleCount = readShorts,
-                channels = channels,
-                endTimestampNs = endTimestampNs,
+            val currentGen = resumeGeneration.get()
+            if (currentGen != seenResumeGen) {
+                seenResumeGen = currentGen
+                fadeFramesRemaining = fadeDurationFrames
+                fadeFrameProgress = 0
+                pllEndNs = Long.MIN_VALUE
+            }
+
+            val stereo = FloatArray(framesJustRead * 2)
+            for (f in 0 until framesJustRead) {
+                var l = readBuf[f * channels].toFloat() / 32768f
+                var r = if (channels >= 2) readBuf[f * channels + 1].toFloat() / 32768f else l
+
+                if (isMicSource) {
+                    val outL = l - dcPrevX[0] + 0.995f * dcPrevY[0]
+                    dcPrevX[0] = l
+                    dcPrevY[0] = outL
+                    l = outL.coerceIn(-1f, 1f)
+
+                    if (channels >= 2) {
+                        val outR = r - dcPrevX[1] + 0.995f * dcPrevY[1]
+                        dcPrevX[1] = r
+                        dcPrevY[1] = outR
+                        r = outR.coerceIn(-1f, 1f)
+                    } else {
+                        r = l
+                    }
+                }
+
+                if (discardFramesRemaining > 0) {
+                    discardFramesRemaining--
+                    stereo[f * 2] = 0f
+                    stereo[f * 2 + 1] = 0f
+                    continue
+                }
+
+                if (fadeFramesRemaining > 0) {
+                    val gain = (fadeFrameProgress.toFloat() / fadeDurationFrames.toFloat()).coerceIn(0f, 1f)
+                    l *= gain
+                    r *= gain
+                    fadeFrameProgress++
+                    fadeFramesRemaining--
+                }
+
+                stereo[f * 2] = l
+                stereo[f * 2 + 1] = r
+            }
+
+            if (discardFramesRemaining > 0 && framesJustRead <= discardFramesRemaining + 1) {
+                // Entire chunk was turn-on transient warm-up
+                pllEndNs = Long.MIN_VALUE
+                continue
+            }
+
+            val chunkDurationNs = (framesJustRead * nsPerFrame).roundToLong()
+            pllEndNs = if (pllEndNs == Long.MIN_VALUE || abs(nowNs - (pllEndNs + chunkDurationNs)) > 40_000_000L) {
+                nowNs
+            } else {
+                val predicted = pllEndNs + chunkDurationNs
+                val blended = (predicted * 0.90 + nowNs * 0.10).roundToLong()
+                blended.coerceIn(nowNs - 12_000_000L, nowNs + 6_000_000L)
+            }
+
+            stream.pushNormalizedStereo(
+                stereoSamples = stereo,
+                frameCount = framesJustRead,
+                endTimestampNs = pllEndNs,
                 wallNowNs = nowNs
             )
         }
     }
 
-    private fun resolveCaptureEndNs(
-        record: AudioRecord,
-        timestamp: AudioTimestamp,
-        totalFramesRead: Long,
-        nowNs: Long
-    ): Long {
-        val status = runCatching {
-            record.getTimestamp(timestamp, AudioTimestamp.TIMEBASE_MONOTONIC)
-        }.getOrDefault(AudioRecord.ERROR)
-
-        if (status == AudioRecord.SUCCESS && timestamp.nanoTime > 0L) {
-            val deltaFrames = totalFramesRead - timestamp.framePosition
-            val estimatedEndNs = timestamp.nanoTime + (deltaFrames * 1_000_000_000L) / sampleRate
-            // Guard against buggy HAL clocks reporting bogus far future/past timestamps (>500ms)
-            if (abs(nowNs - estimatedEndNs) <= 500_000_000L) {
-                return estimatedEndNs
-            }
-        }
-        return nowNs
-    }
-
     private fun mixAndEncodeLoop() {
+        runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_AUDIO) }
+
         val useMic = micRecord != null
         val useInternal = internalRecord != null
         val mixedShorts = ShortArray(mixChunkFrames * outputChannelCount)
@@ -367,11 +450,9 @@ class AudioCaptureMixer(
 
             val elapsedStartMs = System.currentTimeMillis() - startWallMs
             if (!timelineMixer.tryAnchorCursor(useMic, useInternal, elapsedStartMs)) {
-                // If playback-only internal audio is silent at startup (system sends 0 frames while idle),
-                // feed real-time silent PCM after 120ms so MediaCodec emits OUTPUT_FORMAT_CHANGED and muxer doesn't stall.
                 if (!useMic && useInternal && elapsedStartMs > 120L && !idleSilenceSent) {
-                    val silencePtsUs = sessionClock.mediaTimeUs(System.nanoTime())
-                    queuePcmToEncoder(ByteArray(byteBuf.size), byteBuf.size, ensureMonotonicPts(silencePtsUs))
+                    val silencePtsUs = nextContinuousPtsUs(sessionClock.mediaTimeUs(System.nanoTime()), mixChunkFrames)
+                    queuePcmToEncoder(ByteArray(byteBuf.size), byteBuf.size, silencePtsUs)
                     idleSilenceSent = true
                 }
                 sleepQuietly(8L)
@@ -386,12 +467,11 @@ class AudioCaptureMixer(
             timelineMixer.clampLagBehindWallClock(latestEnd)
 
             if (!timelineMixer.isNextWindowReady(useMic, useInternal, mixChunkFrames, nowNs)) {
-                // If internal-only and app stops playing audio mid-recording, keep timeline alive gently
                 if (!useMic && useInternal &&
                     timelineMixer.internalStream.lastActivityWallNs > 0L &&
                     nowNs - timelineMixer.internalStream.lastActivityWallNs > 80_000_000L
                 ) {
-                    val ptsUs = computeChunkPtsUs(timelineMixer.currentCursorNs(), chunkDurationUs)
+                    val ptsUs = nextContinuousPtsUs(sessionClock.mediaTimeUs(timelineMixer.currentCursorNs()), mixChunkFrames)
                     queuePcmToEncoder(ByteArray(byteBuf.size), byteBuf.size, ptsUs)
                     timelineMixer.mixNextChunk(false, false, mixChunkFrames, mixedShorts)
                 } else {
@@ -417,32 +497,24 @@ class AudioCaptureMixer(
                 .asShortBuffer()
                 .put(mixedShorts, 0, mixedShorts.size)
 
-            val ptsUs = computeChunkPtsUs(result.windowStartNs, chunkDurationUs)
+            val ptsUs = nextContinuousPtsUs(sessionClock.mediaTimeUs(result.windowStartNs), result.frameCount)
             queuePcmToEncoder(byteBuf, byteBuf.size, ptsUs)
         }
 
-        signalEncoderEos()
+        signalEncoderEos(chunkDurationUs)
         onAudioLevel(0f)
     }
 
-    private fun computeChunkPtsUs(windowStartNs: Long, chunkDurationUs: Long): Long {
-        val sessionUs = sessionClock.mediaTimeUs(windowStartNs)
-        val nextPts = if (lastPtsUs < 0L) {
-            sessionUs
-        } else {
-            // Keep contiguous audio cadence while tracking session clock cleanly without backward jumps
-            val expected = lastPtsUs + chunkDurationUs
-            val driftUs = sessionUs - expected
-            if (abs(driftUs) <= 15_000L) expected else maxOf(expected, sessionUs)
+    private fun nextContinuousPtsUs(sessionUs: Long, frameCount: Int): Long {
+        if (ptsAnchorUs < 0L) {
+            ptsAnchorUs = maxOf(sessionUs, if (lastPtsUs >= 0L) lastPtsUs + 1_000L else 0L)
+            totalEncodedFrames = 0L
         }
-        lastPtsUs = nextPts
-        return nextPts
-    }
-
-    private fun ensureMonotonicPts(candidateUs: Long): Long {
-        val next = if (lastPtsUs < 0L) candidateUs else maxOf(lastPtsUs + 1_000L, candidateUs)
-        lastPtsUs = next
-        return next
+        val nextPts = ptsAnchorUs + (totalEncodedFrames * 1_000_000L) / sampleRate
+        val clamped = if (lastPtsUs >= 0L && nextPts <= lastPtsUs) lastPtsUs + 1_000L else nextPts
+        totalEncodedFrames += frameCount
+        lastPtsUs = clamped
+        return clamped
     }
 
     private fun queuePcmToEncoder(data: ByteArray, sizeBytes: Int, ptsUs: Long) {
@@ -473,12 +545,12 @@ class AudioCaptureMixer(
         }
     }
 
-    private fun signalEncoderEos() {
+    private fun signalEncoderEos(chunkDurationUs: Long) {
         val codec = audioCodec ?: return
         try {
             val idx = codec.dequeueInputBuffer(30_000L)
             if (idx >= 0) {
-                val ptsUs = (lastPtsUs + 23_219L).coerceAtLeast(0L)
+                val ptsUs = (lastPtsUs + chunkDurationUs).coerceAtLeast(0L)
                 codec.queueInputBuffer(idx, 0, 0, ptsUs, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
             }
         } catch (e: Exception) {
@@ -490,8 +562,16 @@ class AudioCaptureMixer(
         val codec = audioCodec ?: return
         val bufferInfo = MediaCodec.BufferInfo()
         var formatAdded = false
+        var stopDeadlineNs = Long.MAX_VALUE
 
         while (isRunning.get()) {
+            if (stopRequested.get() && stopDeadlineNs == Long.MAX_VALUE) {
+                stopDeadlineNs = System.nanoTime() + 1_400_000_000L
+            }
+            if (stopRequested.get() && System.nanoTime() > stopDeadlineNs) {
+                break
+            }
+
             val outIndex = try {
                 codec.dequeueOutputBuffer(bufferInfo, 10_000L)
             } catch (_: Exception) {
@@ -567,5 +647,25 @@ class AudioCaptureMixer(
         timelineMixer.resetTimeline()
         onAudioLevel(0f)
         AppLogger.i(tag, "Áudio finalizado.")
+    }
+
+    companion object {
+        fun resolveNativeSampleRate(context: Context): Int {
+            val am = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+            val rawRate = am?.getProperty(AudioManager.PROPERTY_OUTPUT_SAMPLE_RATE)?.toIntOrNull()
+            val preferred = when {
+                rawRate == 48000 || rawRate == 44100 -> rawRate
+                else -> 48000
+            }
+            val minBuf = runCatching {
+                AudioRecord.getMinBufferSize(
+                    preferred,
+                    AudioFormat.CHANNEL_IN_MONO,
+                    AudioFormat.ENCODING_PCM_16BIT
+                )
+            }.getOrDefault(-1)
+            if (minBuf > 0) return preferred
+            return 44100
+        }
     }
 }

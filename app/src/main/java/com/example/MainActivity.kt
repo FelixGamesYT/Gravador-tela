@@ -230,8 +230,7 @@ fun StretchCastApp(
         hasCameraPermission
     ) {
         val shouldAuto = recorderState.status == RecordingStatus.RECORDING &&
-            config.captureMode.usesCamera &&
-            config.autoPipWhenRecording &&
+            config.shouldAllowSystemPip() &&
             hasCameraPermission
         onAutoPipStateChanged(shouldAuto, currentPipRational)
     }

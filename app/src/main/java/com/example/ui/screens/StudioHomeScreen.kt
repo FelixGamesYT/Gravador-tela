@@ -342,7 +342,7 @@ fun StudioHomeScreen(
                 )
             }
 
-            if (config.captureMode.usesCamera && hasCameraPermission && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            if (config.captureMode == CaptureMode.CAMERA && hasCameraPermission && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 FilledTonalButton(
                     onClick = onEnterCameraPipWindow,
                     shape = RoundedCornerShape(12.dp),
