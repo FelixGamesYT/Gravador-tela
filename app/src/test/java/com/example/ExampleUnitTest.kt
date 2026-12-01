@@ -1,5 +1,6 @@
 package com.example
 
+import com.example.model.AspectRatioPreset
 import com.example.model.BitratePreset
 import com.example.model.RecordingConfig
 import com.example.model.VideoOrientation
@@ -27,12 +28,16 @@ class ExampleUnitTest {
     fun orientationOutputsExactHorizontal16By9OrVertical9By16() {
         val horizontal = RecordingConfig(
             resolution = VideoResolutionPreset.P1080,
-            orientation = VideoOrientation.HORIZONTAL
+            orientation = VideoOrientation.HORIZONTAL,
+            aspectPreset = AspectRatioPreset.R_16_9
         )
         assertEquals(1920, horizontal.outputWidth())
         assertEquals(1080, horizontal.outputHeight())
 
-        val vertical = horizontal.copy(orientation = VideoOrientation.VERTICAL)
+        val vertical = horizontal.copy(
+            orientation = VideoOrientation.VERTICAL,
+            aspectPreset = AspectRatioPreset.R_9_16
+        )
         assertEquals(1080, vertical.outputWidth())
         assertEquals(1920, vertical.outputHeight())
         assertEquals(vertical.outputWidth() * 16, vertical.outputHeight() * 9)

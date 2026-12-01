@@ -19,9 +19,16 @@ enum class VideoOrientation(val label: String, val ratioText: String) {
 }
 
 enum class CompositionMode(val label: String, val shortLabel: String) {
+    ORIGINAL("Padrão (Original)", "Original"),
     STRETCH("Esticar", "Esticar"),
     CROP("Recortar", "Recortar"),
     PRESERVE("Preservar Proporção", "Preservar"),
+    AUTO("Automático", "Auto")
+}
+
+enum class CameraFramingMode(val label: String, val shortLabel: String) {
+    STRETCH_FILL("Esticar Total", "Esticar"),
+    PRESERVE_ASPECT("Preservar Proporção", "Preservar"),
     AUTO("Automático", "Auto")
 }
 
@@ -112,45 +119,41 @@ data class RecordingConfig(
     val cropZoom: Float = 1f,
     val framingMode: CameraFramingMode = CameraFramingMode.STRETCH_FILL,
     val mirrorMode: CameraMirrorMode = CameraMirrorMode.AUTO,
+    val cameraManualRotation: Int = 0,
+    val previewMirrorMode: CameraMirrorMode = CameraMirrorMode.AUTO,
+    val recordingMirrorMode: CameraMirrorMode = CameraMirrorMode.NORMAL,
+    val frontPreviewMirrored: Boolean = true,
+    val frontRecordingMirrored: Boolean = false,
+    val backPreviewMirrored: Boolean = false,
+    val backRecordingMirrored: Boolean = false,
     val autoPipWhenRecording: Boolean = true,
     val audioSource: AudioSourceOption = AudioSourceOption.MICROPHONE,
+    val micGain: Float = 1.0f,
+    val internalAudioGain: Float = 1.0f,
     val resolution: VideoResolutionPreset = VideoResolutionPreset.P1080,
     val fps: Int = 30,
     val bitratePreset: BitratePreset = BitratePreset.AUTO,
     val pipCorner: PipCorner = PipCorner.BOTTOM_RIGHT,
     val pipSizePercent: Int = 28
 ) {
-    fun outputWidth(): Int {
-        if (aspectPreset == AspectRatioPreset.ORIGINAL) {
-            return resolution.width
-        }
-        if (aspectPreset == AspectRatioPreset.CUSTOM) {
-            return customWidth.coerceAtLeast(320)
-        }
-        val aspect = aspectPreset.targetAspect()
-        return if (orientation == VideoOrientation.HORIZONTAL) {
-            if (aspect >= 1f) resolution.width else (resolution.height * aspect).toInt()
-        } else {
-            if (aspect <= 1f) resolution.height else (resolution.width / aspect).toInt()
+    fun isMirroredFor(lens: CameraLens, isForPreview: Boolean): Boolean {
+        return when (lens) {
+            CameraLens.FRONT -> if (isForPreview) frontPreviewMirrored else frontRecordingMirrored
+            CameraLens.BACK -> if (isForPreview) backPreviewMirrored else backRecordingMirrored
         }
     }
 
-    fun outputHeight(): Int {
-        if (aspectPreset == AspectRatioPreset.ORIGINAL) {
-            return resolution.height
-        }
-        if (aspectPreset == AspectRatioPreset.CUSTOM) {
-            return customHeight.coerceAtLeast(320)
-        }
-        val aspect = aspectPreset.targetAspect()
-        return if (orientation == VideoOrientation.HORIZONTAL) {
-            if (aspect >= 1f) (resolution.width / aspect).toInt() else resolution.height
-        } else {
-            if (aspect <= 1f) resolution.height else (resolution.width * aspect).toInt()
-        }
-    }
+    fun outputWidth(sourceW: Int = 0, sourceH: Int = 0): Int =
+        CompositionMath.computeOutputDimensions(this, sourceW, sourceH).first
 
-    fun outputTag(): String = "${outputWidth()}×${outputHeight()}"
+    fun outputHeight(sourceW: Int = 0, sourceH: Int = 0): Int =
+        CompositionMath.computeOutputDimensions(this, sourceW, sourceH).second
+
+    fun outputTag(sourceW: Int = 0, sourceH: Int = 0): String =
+        "${outputWidth(sourceW, sourceH)}×${outputHeight(sourceW, sourceH)}"
+
+    fun effectiveRatioLabel(sourceW: Int = 0, sourceH: Int = 0): String =
+        CompositionMath.simplifyAspectLabel(outputWidth(sourceW, sourceH), outputHeight(sourceW, sourceH))
 
     fun effectiveBitrateBps(): Int {
         val mbps = bitratePreset.mbps ?: run {
@@ -164,7 +167,9 @@ data class RecordingConfig(
 data class ResolutionSupport(
     val preset: VideoResolutionPreset,
     val isSupported: Boolean,
-    val supportedFps: List<Int>
+    val supportedFps: List<Int>,
+    val supportsVertical: Boolean = isSupported,
+    val verticalSupportedFps: List<Int> = supportedFps
 )
 
 data class HardwareCapabilities(
@@ -174,17 +179,21 @@ data class HardwareCapabilities(
     val hasBackCamera: Boolean,
     val supportsInternalAudio: Boolean,
     val maxSupportedWidth: Int,
-    val maxSupportedHeight: Int
+    val maxSupportedHeight: Int,
+    val widthAlignment: Int = 2,
+    val heightAlignment: Int = 2
 ) {
     fun isResolutionSupported(preset: VideoResolutionPreset): Boolean =
-        resolutions.firstOrNull { it.preset == preset }?.isSupported ?: false
+        resolutions.firstOrNull { it.preset == preset }?.let { it.isSupported || it.supportsVertical } ?: false
 
-    fun supportedFpsFor(preset: VideoResolutionPreset): List<Int> =
-        resolutions.firstOrNull { it.preset == preset }?.supportedFps ?: listOf(30)
+    fun supportedFpsFor(preset: VideoResolutionPreset, vertical: Boolean = false): List<Int> {
+        val sup = resolutions.firstOrNull { it.preset == preset } ?: return emptyList()
+        return if (vertical) sup.verticalSupportedFps else sup.supportedFps
+    }
 
     fun bestAvailableFallback(preferred: VideoResolutionPreset): VideoResolutionPreset {
         if (isResolutionSupported(preferred)) return preferred
-        return resolutions.lastOrNull { it.isSupported }?.preset ?: VideoResolutionPreset.P720
+        return resolutions.lastOrNull { it.isSupported || it.supportsVertical }?.preset ?: VideoResolutionPreset.P720
     }
 }
 

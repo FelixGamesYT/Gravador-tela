@@ -10,7 +10,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 class VideoEncoderSession(
     val width: Int,
     val height: Int,
-    private val fps: Int,
+    private val requestedFps: Int,
     private val bitrateBps: Int,
     private val muxerCoordinator: MediaMuxerCoordinator,
     private val onEncoderError: (String) -> Unit
@@ -20,26 +20,56 @@ class VideoEncoderSession(
     var inputSurface: Surface? = null
         private set
 
+    var actualFps: Int = requestedFps
+        private set
+
     private var drainThread: Thread? = null
     private val isRunning = AtomicBoolean(false)
 
     fun start() {
-        val format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, width, height).apply {
-            setInteger(
-                MediaFormat.KEY_COLOR_FORMAT,
-                MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface
-            )
-            setInteger(MediaFormat.KEY_BIT_RATE, bitrateBps)
-            setInteger(MediaFormat.KEY_FRAME_RATE, fps)
-            setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
+        val candidates = if (requestedFps > 30) listOf(requestedFps, 30, 24) else listOf(requestedFps, 30)
+            .distinct()
+
+        var configuredCodec: MediaCodec? = null
+        var lastException: Exception? = null
+        var chosenFps = requestedFps
+
+        for (fpsCandidate in candidates) {
+            var attemptCodec: MediaCodec? = null
+            try {
+                val format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, width, height).apply {
+                    setInteger(
+                        MediaFormat.KEY_COLOR_FORMAT,
+                        MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface
+                    )
+                    setInteger(MediaFormat.KEY_BIT_RATE, bitrateBps)
+                    setInteger(MediaFormat.KEY_FRAME_RATE, fpsCandidate)
+                    setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
+                }
+                attemptCodec = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
+                attemptCodec.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+                inputSurface = attemptCodec.createInputSurface()
+                attemptCodec.start()
+                configuredCodec = attemptCodec
+                chosenFps = fpsCandidate
+                break
+            } catch (e: Exception) {
+                lastException = e
+                AppLogger.w(tag, "Falha ao configurar H.264 ${width}x${height}@${fpsCandidate}fps: ${e.message}")
+                runCatching { attemptCodec?.release() }
+            }
         }
 
-        val encoder = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
-        encoder.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
-        inputSurface = encoder.createInputSurface()
-        encoder.start()
+        val encoder = configuredCodec
+            ?: throw (lastException ?: IllegalStateException("Falha ao inicializar encoder H.264"))
+
         codec = encoder
-        AppLogger.i(tag, "Encoder H.264 iniciado: ${width}x${height} @ ${fps}fps, ${bitrateBps / 1000}kbps")
+        actualFps = chosenFps
+        if (chosenFps != requestedFps) {
+            AppLogger.w(tag, "Fallback seguro de FPS: solicitado=${requestedFps}fps, ativo=${chosenFps}fps em ${width}x${height}")
+        } else {
+            AppLogger.i(tag, "Encoder H.264 iniciado: ${width}x${height} @ ${chosenFps}fps, ${bitrateBps / 1000}kbps")
+        }
 
         isRunning.set(true)
         drainThread = Thread({ drainLoop() }, "VideoDrainThread").apply { start() }
@@ -57,7 +87,9 @@ class VideoEncoderSession(
                     outIndex == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
                         if (!formatAdded) {
                             muxerCoordinator.addVideoTrack(encoder.outputFormat)
-                            muxerCoordinator.waitUntilStarted(4000L)
+                            if (!muxerCoordinator.waitUntilStarted(5000L) && isRunning.get()) {
+                                AppLogger.w(tag, "Timeout aguardando início do muxer de vídeo")
+                            }
                             formatAdded = true
                         }
                     }
@@ -79,6 +111,7 @@ class VideoEncoderSession(
         } catch (e: Exception) {
             if (isRunning.get()) {
                 AppLogger.e(tag, "Erro no loop de drenagem do encoder de vídeo", e)
+                muxerCoordinator.abortPendingStart()
                 onEncoderError("Falha na codificação de vídeo: ${e.localizedMessage ?: "erro de codec"}")
             }
         }
@@ -89,7 +122,7 @@ class VideoEncoderSession(
         if (encoder != null && isRunning.get()) {
             runCatching { encoder.signalEndOfInputStream() }
         }
-        runCatching { drainThread?.join(1500L) }
+        runCatching { drainThread?.join(1800L) }
         isRunning.set(false)
         drainThread = null
 

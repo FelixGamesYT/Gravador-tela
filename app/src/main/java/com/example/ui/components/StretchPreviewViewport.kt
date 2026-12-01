@@ -17,6 +17,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -29,14 +30,19 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AspectRatio
 import androidx.compose.material.icons.filled.CameraAlt
+import androidx.compose.material.icons.filled.CenterFocusStrong
+import androidx.compose.material.icons.filled.Crop
 import androidx.compose.material.icons.filled.ScreenShare
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
@@ -49,12 +55,16 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
+import com.example.model.AspectRatioPreset
 import com.example.model.CaptureMode
+import com.example.model.CompositionMath
+import com.example.model.CompositionMode
 import com.example.model.RecorderState
 import com.example.model.RecordingConfig
 import com.example.model.RecordingStatus
@@ -77,6 +87,8 @@ fun StretchPreviewViewport(
     hasCameraPermission: Boolean,
     onRequestCameraPermission: () -> Unit,
     isPipWindowMode: Boolean = false,
+    onUpdateCropOffsets: ((Float, Float) -> Unit)? = null,
+    onResetCrop: (() -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
     val infiniteTransition = rememberInfiniteTransition(label = "previewPulse")
@@ -90,9 +102,32 @@ fun StretchPreviewViewport(
         label = "pulseAlpha"
     )
 
+    LaunchedEffect(isPipWindowMode) {
+        coordinator.setSelfViewPipWindow(isPipWindowMode)
+    }
+
     val isCameraActive = config.captureMode.usesCamera && hasCameraPermission
-    val isHorizontal = config.orientation == VideoOrientation.HORIZONTAL
-    val previewAspect = if (isHorizontal) 16f / 9f else 9f / 16f
+    val (srcW, srcH) = when (config.captureMode) {
+        CaptureMode.CAMERA -> recorderState.cameraSourceWidth to recorderState.cameraSourceHeight
+        else -> recorderState.sourceWidth to recorderState.sourceHeight
+    }
+    val previewAspect = CompositionMath.targetAspect(config, srcW, srcH)
+    val isWide = previewAspect >= 1f
+
+    val dragModifier = if (!isPipWindowMode &&
+        (config.compositionMode == CompositionMode.CROP || config.compositionMode == CompositionMode.AUTO) &&
+        onUpdateCropOffsets != null
+    ) {
+        Modifier.pointerInput(config.compositionMode, config.cropZoom) {
+            detectDragGestures { change, dragAmount ->
+                change.consume()
+                val sensitivity = 320f * config.cropZoom
+                val newX = (config.cropOffsetX + dragAmount.x / sensitivity).coerceIn(-1f, 1f)
+                val newY = (config.cropOffsetY - dragAmount.y / sensitivity).coerceIn(-1f, 1f)
+                onUpdateCropOffsets(newX, newY)
+            }
+        }
+    } else Modifier
 
     val containerModifier = if (isPipWindowMode) {
         modifier
@@ -101,13 +136,13 @@ fun StretchPreviewViewport(
     } else {
         modifier
             .then(
-                if (isHorizontal) {
+                if (isWide) {
                     Modifier.fillMaxWidth()
                 } else {
-                    Modifier.heightIn(max = 320.dp)
+                    Modifier.heightIn(max = 340.dp)
                 }
             )
-            .aspectRatio(previewAspect, matchHeightConstraintsFirst = !isHorizontal)
+            .aspectRatio(previewAspect.coerceIn(0.4f, 2.5f), matchHeightConstraintsFirst = !isWide)
             .clip(RoundedCornerShape(16.dp))
             .background(StudioSurface)
             .border(
@@ -119,7 +154,8 @@ fun StretchPreviewViewport(
                 },
                 shape = RoundedCornerShape(16.dp)
             )
-            .testTag("preview_16_9_viewport")
+            .then(dragModifier)
+            .testTag("preview_viewport")
     }
 
     Box(
@@ -191,8 +227,23 @@ fun StretchPreviewViewport(
             )
         }
 
+        if (!isPipWindowMode && config.compositionMode == CompositionMode.CROP) {
+            Canvas(modifier = Modifier.fillMaxSize()) {
+                val w = size.width
+                val h = size.height
+                val dash = PathEffect.dashPathEffect(floatArrayOf(8f, 8f), 0f)
+                drawLine(Color.White.copy(alpha = 0.22f), Offset(w / 3f, 0f), Offset(w / 3f, h), strokeWidth = 1f, pathEffect = dash)
+                drawLine(Color.White.copy(alpha = 0.22f), Offset(2f * w / 3f, 0f), Offset(2f * w / 3f, h), strokeWidth = 1f, pathEffect = dash)
+                drawLine(Color.White.copy(alpha = 0.22f), Offset(0f, h / 3f), Offset(w, h / 3f), strokeWidth = 1f, pathEffect = dash)
+                drawLine(Color.White.copy(alpha = 0.22f), Offset(0f, 2f * h / 3f), Offset(w, 2f * h / 3f), strokeWidth = 1f, pathEffect = dash)
+            }
+        }
+
         if (!isPipWindowMode) {
-            if (isHorizontal) {
+            val outTag = config.outputTag(srcW, srcH)
+            val ratioTag = config.effectiveRatioLabel(srcW, srcH)
+
+            if (isWide) {
                 Row(
                     modifier = Modifier
                         .align(Alignment.TopStart)
@@ -210,7 +261,7 @@ fun StretchPreviewViewport(
                         modifier = Modifier.size(14.dp)
                     )
                     Text(
-                        text = "${config.orientation.ratioText} • ${config.outputTag()} • ${config.fps} FPS",
+                        text = "$ratioTag • $outTag • ${config.fps} FPS",
                         style = MaterialTheme.typography.labelSmall,
                         color = StudioTextPrimary
                     )
@@ -270,39 +321,30 @@ fun StretchPreviewViewport(
                         modifier = Modifier.size(13.dp)
                     )
                     Text(
-                        text = "${config.orientation.ratioText} • ${config.outputTag()}",
+                        text = "$ratioTag • $outTag • ${config.fps} FPS",
                         style = MaterialTheme.typography.labelSmall,
                         color = StudioTextPrimary
                     )
                 }
             }
 
-            val (srcW, srcH) = when (config.captureMode) {
-                CaptureMode.CAMERA -> recorderState.cameraSourceWidth to recorderState.cameraSourceHeight
-                else -> recorderState.sourceWidth to recorderState.sourceHeight
-            }
             if (srcW > 0 && srcH > 0) {
                 val srcAspect = srcW.toFloat() / srcH.toFloat()
-                val targetAspect = if (isHorizontal) 16f / 9f else 9f / 16f
-                val stretch = targetAspect / srcAspect
+                val stretch = previewAspect / srcAspect
                 val stretchLabel = if (kotlin.math.abs(stretch - 1f) < 0.06f) {
-                    String.format(
-                        Locale.US,
-                        "%d×%d → %s (1:1)",
-                        srcW,
-                        srcH,
-                        config.orientation.ratioText
-                    )
+                    String.format(Locale.US, "%d×%d → %s (1:1)", srcW, srcH, ratioTag)
                 } else {
-                    String.format(
-                        Locale.US,
-                        "%d×%d → %s (%.2f×)",
-                        srcW,
-                        srcH,
-                        config.orientation.ratioText,
-                        stretch
-                    )
+                    String.format(Locale.US, "%d×%d → %s (%.2f×)", srcW, srcH, ratioTag, stretch)
                 }
+
+                val infoBadgeText = when (config.compositionMode) {
+                    CompositionMode.ORIGINAL -> "$srcW×$srcH → $outTag • PADRÃO"
+                    CompositionMode.STRETCH -> "$stretchLabel • ESTICAR"
+                    CompositionMode.CROP -> "$srcW×$srcH → $outTag • RECORTAR (${String.format(Locale.US, "%.1f", config.cropZoom)}×)"
+                    CompositionMode.PRESERVE -> "$srcW×$srcH → $outTag • PRESERVAR"
+                    CompositionMode.AUTO -> "$srcW×$srcH → $outTag • AUTO"
+                }
+
                 Box(
                     modifier = Modifier
                         .align(Alignment.BottomStart)
@@ -312,9 +354,30 @@ fun StretchPreviewViewport(
                         .padding(horizontal = 8.dp, vertical = 4.dp)
                 ) {
                     Text(
-                        text = stretchLabel,
+                        text = infoBadgeText,
                         style = MaterialTheme.typography.labelSmall,
                         color = TelemetryCyan
+                    )
+                }
+            }
+
+            if ((config.compositionMode == CompositionMode.CROP || config.compositionMode == CompositionMode.AUTO) &&
+                onResetCrop != null
+            ) {
+                IconButton(
+                    onClick = onResetCrop,
+                    modifier = Modifier
+                        .align(Alignment.BottomEnd)
+                        .padding(4.dp)
+                        .minimumInteractiveComponentSize()
+                        .clip(CircleShape)
+                        .background(Color.Black.copy(alpha = 0.75f))
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.CenterFocusStrong,
+                        contentDescription = "Centralizar Recorte",
+                        tint = TelemetryCyan,
+                        modifier = Modifier.size(20.dp)
                     )
                 }
             }
@@ -328,61 +391,78 @@ private fun ScreenModeMonitorCanvas(
     recorderState: RecorderState,
     modifier: Modifier = Modifier
 ) {
-    val srcW = recorderState.sourceWidth.coerceAtLeast(1080)
-    val srcH = recorderState.sourceHeight.coerceAtLeast(2400)
+    val srcW = recorderState.sourceWidth.takeIf { it > 0 } ?: 1080
+    val srcH = recorderState.sourceHeight.takeIf { it > 0 } ?: 2400
+    val outW = config.outputWidth(srcW, srcH)
+    val outH = config.outputHeight(srcW, srcH)
+    val xform = CompositionMath.computeTransform(
+        mode = config.compositionMode,
+        srcW = srcW,
+        srcH = srcH,
+        targetW = outW,
+        targetH = outH,
+        cropOffsetX = config.cropOffsetX,
+        cropOffsetY = config.cropOffsetY,
+        cropZoom = config.cropZoom
+    )
 
     Box(
-        modifier = modifier.background(
-            Brush.radialGradient(
-                colors = listOf(StudioSurfaceElevated, StudioSurface)
-            )
-        ),
+        modifier = modifier.background(Color.Black),
         contentAlignment = Alignment.Center
     ) {
         Canvas(modifier = Modifier.fillMaxSize()) {
             val w = size.width
             val h = size.height
 
-            val stepX = w / 6f
-            val stepY = h / 4f
+            val quadW = w * xform.scaleX
+            val quadH = h * xform.scaleY
+            val left = (w - quadW) / 2f + (xform.translateX * w * 0.5f)
+            val top = (h - quadH) / 2f - (xform.translateY * h * 0.5f)
+
+            drawRect(
+                brush = Brush.radialGradient(
+                    colors = listOf(StudioSurfaceElevated, StudioSurface)
+                ),
+                topLeft = Offset(left, top),
+                size = Size(quadW, quadH)
+            )
+
+            val stepX = quadW / 6f
+            val stepY = quadH / 4f
             for (i in 1..5) {
                 drawLine(
-                    color = StudioBorder.copy(alpha = 0.4f),
-                    start = Offset(stepX * i, 0f),
-                    end = Offset(stepX * i, h),
+                    color = StudioBorder.copy(alpha = 0.45f),
+                    start = Offset(left + stepX * i, top),
+                    end = Offset(left + stepX * i, top + quadH),
                     strokeWidth = 1f
                 )
             }
             for (j in 1..3) {
                 drawLine(
-                    color = StudioBorder.copy(alpha = 0.4f),
-                    start = Offset(0f, stepY * j),
-                    end = Offset(w, stepY * j),
+                    color = StudioBorder.copy(alpha = 0.45f),
+                    start = Offset(left, top + stepY * j),
+                    end = Offset(left + quadW, top + stepY * j),
                     strokeWidth = 1f
                 )
             }
 
-            val innerW = (w * 0.42f).coerceAtMost(h * 0.45f)
-            val innerH = h * 0.72f
-            val innerLeft = (w - innerW) / 2f
-            val innerTop = (h - innerH) / 2f
             drawRoundRect(
-                color = TelemetryCyan.copy(alpha = 0.45f),
-                topLeft = Offset(innerLeft, innerTop),
-                size = Size(innerW, innerH),
-                cornerRadius = CornerRadius(12f, 12f),
-                style = Stroke(
-                    width = 2.5f,
-                    pathEffect = PathEffect.dashPathEffect(floatArrayOf(10f, 8f), 0f)
-                )
+                color = TelemetryCyan.copy(alpha = 0.55f),
+                topLeft = Offset(left + 4f, top + 4f),
+                size = Size((quadW - 8f).coerceAtLeast(4f), (quadH - 8f).coerceAtLeast(4f)),
+                cornerRadius = CornerRadius(10f, 10f),
+                style = Stroke(width = 2.5f)
             )
 
             drawRoundRect(
                 color = BroadcastCrimson.copy(alpha = 0.55f),
-                topLeft = Offset(12f, 12f),
-                size = Size(w - 24f, h - 24f),
+                topLeft = Offset(8f, 8f),
+                size = Size((w - 16f).coerceAtLeast(4f), (h - 16f).coerceAtLeast(4f)),
                 cornerRadius = CornerRadius(14f, 14f),
-                style = Stroke(width = 2.5f)
+                style = Stroke(
+                    width = 2f,
+                    pathEffect = PathEffect.dashPathEffect(floatArrayOf(10f, 8f), 0f)
+                )
             )
         }
 
@@ -399,9 +479,9 @@ private fun ScreenModeMonitorCanvas(
             Spacer(modifier = Modifier.height(6.dp))
             Text(
                 text = if (recorderState.status == RecordingStatus.RECORDING) {
-                    "Capturando Tela (${config.orientation.label})"
+                    "Capturando Tela (${config.effectiveRatioLabel(srcW, srcH)})"
                 } else {
-                    "Modo Tela • ${config.orientation.label} ${config.orientation.ratioText}"
+                    "Modo Tela • ${config.effectiveRatioLabel(srcW, srcH)}"
                 },
                 style = MaterialTheme.typography.titleSmall,
                 color = StudioTextPrimary,
@@ -409,8 +489,14 @@ private fun ScreenModeMonitorCanvas(
                 textAlign = TextAlign.Center
             )
             Spacer(modifier = Modifier.height(2.dp))
+            val summaryText = when (xform.effectiveMode) {
+                CompositionMode.STRETCH -> "${srcW}×${srcH} esticado para ${outW}×${outH} sem barras pretas"
+                CompositionMode.CROP -> "${srcW}×${srcH} recortado para ${outW}×${outH} (zoom ${String.format(Locale.US, "%.1f", config.cropZoom)}×)"
+                CompositionMode.PRESERVE, CompositionMode.ORIGINAL -> "${srcW}×${srcH} preservado em ${outW}×${outH}"
+                CompositionMode.AUTO -> "${srcW}×${srcH} ajustado automaticamente para ${outW}×${outH}"
+            }
             Text(
-                text = "${srcW}×${srcH} esticado para ${config.outputTag()} sem barras pretas",
+                text = summaryText,
                 style = MaterialTheme.typography.bodyMedium,
                 color = StudioTextSecondary,
                 textAlign = TextAlign.Center

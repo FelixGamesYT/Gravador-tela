@@ -16,8 +16,9 @@ import android.view.Surface
 import com.example.logging.AppLogger
 import com.example.model.AspectRatioPreset
 import com.example.model.CameraFramingMode
-import com.example.model.CameraMirrorMode
+import com.example.model.CameraLens
 import com.example.model.CaptureMode
+import com.example.model.CompositionMath
 import com.example.model.CompositionMode
 import com.example.model.PipCorner
 import java.nio.ByteBuffer
@@ -28,8 +29,8 @@ import java.util.concurrent.TimeUnit
 
 /**
  * Non-blocking OpenGL ES 2.0 + EGL14 engine.
- * Intentionally stretches ANY source aspect ratio (vertical phone screen, vertical camera,
- * 4:3, split-screen, etc.) directly into a full 16:9 frame with ZERO letterboxing and ZERO cropping.
+ * Preserves StretchCast's classic full-frame STRETCH mode while supporting ORIGINAL,
+ * CROP (with pan/zoom), PRESERVE (black bars), and AUTO across preview and H.264 export.
  */
 class StretchGlEngine {
 
@@ -58,6 +59,11 @@ class StretchGlEngine {
     private var uTexMatrixLoc = -1
     private var uTextureLoc = -1
 
+    private var solidProgram = 0
+    private var sPositionLoc = -1
+    private var sPosMatrixLoc = -1
+    private var sColorLoc = -1
+
     private var screenTexId = 0
     private var cameraTexId = 0
 
@@ -82,6 +88,8 @@ class StretchGlEngine {
     @Volatile
     private var isPaused: Boolean = false
     @Volatile
+    private var isSelfViewPipWindow: Boolean = false
+    @Volatile
     private var isAppCapturedVisible: Boolean = true
     @Volatile
     private var pipCorner: PipCorner = PipCorner.BOTTOM_RIGHT
@@ -89,17 +97,36 @@ class StretchGlEngine {
     private var pipSizePercent: Int = 28
 
     @Volatile
+    private var activeCameraLens: CameraLens = CameraLens.FRONT
+    @Volatile
+    private var cameraGeneration: Long = 0L
+    @Volatile
+    private var cameraTransformGeneration: Long = -1L
+    @Volatile
     private var cameraRotationDegrees: Int = 0
     @Volatile
-    private var cameraMirroring: Boolean = false
+    private var cameraTargetRotationDegrees: Int = 0
+    @Volatile
+    private var cameraHasTransform: Boolean = true
+    @Volatile
+    private var cameraHalMirroring: Boolean = false
+    @Volatile
+    private var cameraManualRotation: Int = 0
     @Volatile
     private var cameraSourceWidth: Int = 0
     @Volatile
     private var cameraSourceHeight: Int = 0
     @Volatile
     private var cameraFramingMode: CameraFramingMode = CameraFramingMode.STRETCH_FILL
+
     @Volatile
-    private var cameraMirrorMode: CameraMirrorMode = CameraMirrorMode.AUTO
+    private var frontPreviewMirrored: Boolean = true
+    @Volatile
+    private var frontRecordingMirrored: Boolean = false
+    @Volatile
+    private var backPreviewMirrored: Boolean = false
+    @Volatile
+    private var backRecordingMirrored: Boolean = false
 
     @Volatile
     private var compositionMode: CompositionMode = CompositionMode.STRETCH
@@ -125,21 +152,17 @@ class StretchGlEngine {
     @Volatile
     private var screenSourceHeight: Int = 1080
 
-    private var recordingStartNs: Long = 0L
-    private var totalPausedNs: Long = 0L
-    private var pauseStartNs: Long = 0L
+    @Volatile
+    private var sessionClock: RecordingSessionClock = RecordingSessionClock()
     private var targetFps: Int = 30
     private var lastEncodedPtsNs: Long = -1L
     private var lastWallEncodeNs: Long = 0L
 
     private val screenStMatrix = FloatArray(16).apply { Matrix.setIdentityM(this, 0) }
     private val cameraStMatrix = FloatArray(16).apply { Matrix.setIdentityM(this, 0) }
-    private val identityMatrix = FloatArray(16).apply { Matrix.setIdentityM(this, 0) }
     private val workPosMatrix = FloatArray(16)
+    private val workBorderMatrix = FloatArray(16)
     private val workTexMatrix = FloatArray(16)
-    private val workUserMatrix = FloatArray(16)
-    private val workCropMatrix = FloatArray(16)
-    private val workCombinedMatrix = FloatArray(16)
 
     private val quadVertices: FloatBuffer = ByteBuffer.allocateDirect(4 * 4 * 4)
         .order(ByteOrder.nativeOrder())
@@ -158,10 +181,6 @@ class StretchGlEngine {
 
     private var heartbeatRunnable: Runnable? = null
 
-    /**
-     * Starts the GL thread without blocking the calling thread (zero ANR risk).
-     * Subsequent operations posted to glHandler execute strictly in FIFO order after init.
-     */
     fun start() {
         if (glThread != null) return
         val thread = HandlerThread("StretchGlThread").apply { start() }
@@ -195,6 +214,13 @@ class StretchGlEngine {
         glHandler?.post { renderPreviewOnly() }
     }
 
+    fun setSelfViewPipWindow(isPipWindow: Boolean) {
+        if (isSelfViewPipWindow != isPipWindow) {
+            isSelfViewPipWindow = isPipWindow
+            glHandler?.post { renderPreviewOnly() }
+        }
+    }
+
     fun setPipConfig(corner: PipCorner, sizePercent: Int) {
         pipCorner = corner
         pipSizePercent = sizePercent.coerceIn(20, 42)
@@ -205,9 +231,30 @@ class StretchGlEngine {
         isAppCapturedVisible = visible
     }
 
-    fun setCameraTransform(rotationDegrees: Int, isMirroring: Boolean, sourceWidth: Int, sourceHeight: Int) {
+    fun resetCameraForLensSwitch(newLens: CameraLens, generation: Long) {
+        activeCameraLens = newLens
+        cameraGeneration = generation
+        hasCameraFrame = false
+        glHandler?.post { renderPreviewOnly() }
+    }
+
+    fun setCameraTransform(
+        generation: Long,
+        lens: CameraLens,
+        rotationDegrees: Int,
+        targetRotationDegrees: Int,
+        hasCameraTransform: Boolean,
+        isMirroring: Boolean,
+        sourceWidth: Int,
+        sourceHeight: Int
+    ) {
+        if (generation < cameraGeneration) return
+        activeCameraLens = lens
+        cameraTransformGeneration = generation
         cameraRotationDegrees = rotationDegrees
-        cameraMirroring = isMirroring
+        cameraTargetRotationDegrees = targetRotationDegrees
+        cameraHasTransform = hasCameraTransform
+        cameraHalMirroring = isMirroring
         cameraSourceWidth = sourceWidth
         cameraSourceHeight = sourceHeight
         glHandler?.post { renderPreviewOnly() }
@@ -218,8 +265,18 @@ class StretchGlEngine {
         glHandler?.post { renderPreviewOnly() }
     }
 
-    fun setCameraMirrorMode(mode: CameraMirrorMode) {
-        cameraMirrorMode = mode
+    fun setCameraMirrorSettings(
+        frontPreview: Boolean,
+        frontRecording: Boolean,
+        backPreview: Boolean,
+        backRecording: Boolean,
+        manualRotation: Int
+    ) {
+        frontPreviewMirrored = frontPreview
+        frontRecordingMirrored = frontRecording
+        backPreviewMirrored = backPreview
+        backRecordingMirrored = backRecording
+        cameraManualRotation = CompositionMath.normalizeDegrees(manualRotation)
         glHandler?.post { renderPreviewOnly() }
     }
 
@@ -229,6 +286,7 @@ class StretchGlEngine {
         screenSourceHeight = height
         glHandler?.post {
             runCatching { screenSurfaceTexture?.setDefaultBufferSize(width, height) }
+            renderPreviewOnly()
         }
     }
 
@@ -245,61 +303,26 @@ class StretchGlEngine {
         aspectPreset = preset
         customWidth = custW
         customHeight = custH
-        cropOffsetX = offsetX
-        cropOffsetY = offsetY
+        cropOffsetX = offsetX.coerceIn(-1f, 1f)
+        cropOffsetY = offsetY.coerceIn(-1f, 1f)
         cropZoom = zoom.coerceIn(1f, 3f)
         glHandler?.post { renderPreviewOnly() }
     }
 
     private fun buildCompositionMatrix(outMatrix: FloatArray, srcW: Int, srcH: Int, targetW: Int, targetH: Int) {
         Matrix.setIdentityM(outMatrix, 0)
-        if (compositionMode == CompositionMode.STRETCH) {
-            return
-        }
-
-        val targetAspect = when (aspectPreset) {
-            AspectRatioPreset.ORIGINAL -> if (srcH > 0) srcW.toFloat() / srcH.toFloat() else (16f / 9f)
-            AspectRatioPreset.CUSTOM -> if (customHeight > 0) customWidth.toFloat() / customHeight.toFloat() else (16f / 9f)
-            else -> aspectPreset.targetAspect()
-        }
-
-        val srcAspect = if (srcH > 0) srcW.toFloat() / srcH.toFloat() else (16f / 9f)
-        val effectiveMode = if (compositionMode == CompositionMode.AUTO) {
-            if (kotlin.math.abs(srcAspect - targetAspect) > 0.08f) CompositionMode.CROP else CompositionMode.STRETCH
-        } else {
-            compositionMode
-        }
-
-        if (srcW <= 0 || srcH <= 0 || targetW <= 0 || targetH <= 0) return
-
-        when (effectiveMode) {
-            CompositionMode.PRESERVE -> {
-                var scaleX = 1f
-                var scaleY = 1f
-                val vpAspect = targetW.toFloat() / targetH.toFloat()
-                if (srcAspect > vpAspect * 1.01f) {
-                    scaleY = vpAspect / srcAspect
-                } else if (srcAspect < vpAspect * 0.99f) {
-                    scaleX = srcAspect / vpAspect
-                }
-                Matrix.scaleM(outMatrix, 0, scaleX, scaleY, 1f)
-            }
-            CompositionMode.CROP -> {
-                val vpAspect = targetW.toFloat() / targetH.toFloat()
-                var scaleX = 1f
-                var scaleY = 1f
-                if (srcAspect > vpAspect) {
-                    scaleX = vpAspect / srcAspect
-                } else {
-                    scaleY = srcAspect / vpAspect
-                }
-                scaleX *= cropZoom
-                scaleY *= cropZoom
-                Matrix.translateM(outMatrix, 0, cropOffsetX, cropOffsetY, 0f)
-                Matrix.scaleM(outMatrix, 0, scaleX, scaleY, 1f)
-            }
-            else -> {}
-        }
+        val xform = CompositionMath.computeTransform(
+            mode = compositionMode,
+            srcW = srcW,
+            srcH = srcH,
+            targetW = targetW,
+            targetH = targetH,
+            cropOffsetX = cropOffsetX,
+            cropOffsetY = cropOffsetY,
+            cropZoom = cropZoom
+        )
+        Matrix.translateM(outMatrix, 0, xform.translateX, xform.translateY, 0f)
+        Matrix.scaleM(outMatrix, 0, xform.scaleX, xform.scaleY, 1f)
     }
 
     fun attachPreviewSurface(surfaceTexture: SurfaceTexture?, width: Int, height: Int) {
@@ -318,10 +341,6 @@ class StretchGlEngine {
         }
     }
 
-    /**
-     * Releases preview EGLSurface first and then releases the TextureView's SurfaceTexture
-     * on the GL thread to prevent SurfaceFlinger/BufferQueue stalls on the Main Thread.
-     */
     fun detachPreviewSurface(surfaceTextureToRelease: SurfaceTexture?) {
         glHandler?.post {
             if (surfaceTextureToRelease == null || surfaceTextureToRelease === currentPreviewSurfaceTexture) {
@@ -340,7 +359,13 @@ class StretchGlEngine {
         }
     }
 
-    fun startEncoderSurface(encoderInputSurface: Surface, width: Int, height: Int, fps: Int) {
+    fun startEncoderSurface(
+        encoderInputSurface: Surface,
+        width: Int,
+        height: Int,
+        fps: Int,
+        clock: RecordingSessionClock
+    ) {
         val handler = glHandler ?: return
         val latch = CountDownLatch(1)
         handler.post {
@@ -349,11 +374,9 @@ class StretchGlEngine {
                 encoderWidth = width
                 encoderHeight = height
                 targetFps = fps.coerceIn(15, 60)
+                sessionClock = clock
                 isRecordingActive = true
                 isPaused = false
-                recordingStartNs = System.nanoTime()
-                totalPausedNs = 0L
-                pauseStartNs = 0L
                 lastEncodedPtsNs = -1L
                 lastWallEncodeNs = 0L
 
@@ -378,14 +401,6 @@ class StretchGlEngine {
 
     fun setPaused(paused: Boolean) {
         glHandler?.post {
-            if (isPaused == paused) return@post
-            val now = System.nanoTime()
-            if (paused) {
-                pauseStartNs = now
-            } else if (pauseStartNs > 0L) {
-                totalPausedNs += (now - pauseStartNs)
-                pauseStartNs = 0L
-            }
             isPaused = paused
         }
     }
@@ -433,6 +448,10 @@ class StretchGlEngine {
                 GLES20.glDeleteProgram(oesProgram)
                 oesProgram = 0
             }
+            if (solidProgram != 0) {
+                GLES20.glDeleteProgram(solidProgram)
+                solidProgram = 0
+            }
             if (screenTexId != 0 || cameraTexId != 0) {
                 GLES20.glDeleteTextures(2, intArrayOf(screenTexId, cameraTexId), 0)
                 screenTexId = 0
@@ -451,7 +470,7 @@ class StretchGlEngine {
         val handler = glHandler ?: return
         heartbeatRunnable?.let { handler.removeCallbacks(it) }
         val intervalMs = (1000L / targetFps.coerceAtLeast(15)).coerceAtLeast(16L)
-        val stallThresholdNs = intervalMs * 1_300_000L
+        val stallThresholdNs = intervalMs * 1_250_000L
         val runnable = object : Runnable {
             override fun run() {
                 if (!isRecordingActive) return
@@ -476,7 +495,7 @@ class StretchGlEngine {
         }
 
         val eglRecordableAndroid = 0x3142
-        val attribList = intArrayOf(
+        val primaryAttribs = intArrayOf(
             EGL14.EGL_RED_SIZE, 8,
             EGL14.EGL_GREEN_SIZE, 8,
             EGL14.EGL_BLUE_SIZE, 8,
@@ -487,7 +506,19 @@ class StretchGlEngine {
         )
         val configs = arrayOfNulls<EGLConfig>(1)
         val numConfigs = IntArray(1)
-        if (!EGL14.eglChooseConfig(eglDisplay, attribList, 0, configs, 0, 1, numConfigs, 0) || numConfigs[0] <= 0) {
+        var ok = EGL14.eglChooseConfig(eglDisplay, primaryAttribs, 0, configs, 0, 1, numConfigs, 0) && numConfigs[0] > 0
+        if (!ok) {
+            val fallbackAttribs = intArrayOf(
+                EGL14.EGL_RED_SIZE, 8,
+                EGL14.EGL_GREEN_SIZE, 8,
+                EGL14.EGL_BLUE_SIZE, 8,
+                EGL14.EGL_ALPHA_SIZE, 8,
+                EGL14.EGL_RENDERABLE_TYPE, EGL14.EGL_OPENGL_ES2_BIT,
+                EGL14.EGL_NONE
+            )
+            ok = EGL14.eglChooseConfig(eglDisplay, fallbackAttribs, 0, configs, 0, 1, numConfigs, 0) && numConfigs[0] > 0
+        }
+        if (!ok || configs[0] == null) {
             throw RuntimeException("Nenhuma configuração EGL14 compatível encontrada")
         }
         eglConfig = configs[0]
@@ -548,6 +579,33 @@ class StretchGlEngine {
         uPosMatrixLoc = GLES20.glGetUniformLocation(oesProgram, "uPosMatrix")
         uTexMatrixLoc = GLES20.glGetUniformLocation(oesProgram, "uTexMatrix")
         uTextureLoc = GLES20.glGetUniformLocation(oesProgram, "sTexture")
+
+        val solidVsCode = """
+            uniform mat4 uPosMatrix;
+            attribute vec4 aPosition;
+            void main() {
+                gl_Position = uPosMatrix * aPosition;
+            }
+        """.trimIndent()
+        val solidFsCode = """
+            precision mediump float;
+            uniform vec4 uColor;
+            void main() {
+                gl_FragColor = uColor;
+            }
+        """.trimIndent()
+        val sVs = compileShader(GLES20.GL_VERTEX_SHADER, solidVsCode)
+        val sFs = compileShader(GLES20.GL_FRAGMENT_SHADER, solidFsCode)
+        solidProgram = GLES20.glCreateProgram().also { prog ->
+            GLES20.glAttachShader(prog, sVs)
+            GLES20.glAttachShader(prog, sFs)
+            GLES20.glLinkProgram(prog)
+        }
+        GLES20.glDeleteShader(sVs)
+        GLES20.glDeleteShader(sFs)
+        sPositionLoc = GLES20.glGetAttribLocation(solidProgram, "aPosition")
+        sPosMatrixLoc = GLES20.glGetUniformLocation(solidProgram, "uPosMatrix")
+        sColorLoc = GLES20.glGetUniformLocation(solidProgram, "uColor")
     }
 
     private fun compileShader(type: Int, code: String): Int {
@@ -596,7 +654,10 @@ class StretchGlEngine {
                 runCatching {
                     st.updateTexImage()
                     st.getTransformMatrix(cameraStMatrix)
-                    hasCameraFrame = true
+                    // Wait until TransformationInfo for the current camera bind generation has arrived
+                    if (cameraTransformGeneration >= cameraGeneration) {
+                        hasCameraFrame = true
+                    }
                     renderAllOutputs(allowEncoderThrottle = true)
                 }
             }, handler)
@@ -630,7 +691,7 @@ class StretchGlEngine {
 
         if (!EGL14.eglMakeCurrent(eglDisplay, encoderEglSurface, encoderEglSurface, eglContext)) return
 
-        var ptsNs = (nowNs - recordingStartNs - totalPausedNs).coerceAtLeast(0L)
+        var ptsNs = sessionClock.mediaTimeNs(nowNs)
         if (ptsNs <= lastEncodedPtsNs) {
             ptsNs = lastEncodedPtsNs + 1_000_000L
         }
@@ -649,27 +710,60 @@ class StretchGlEngine {
         GLES20.glClearColor(0.0f, 0.0f, 0.0f, 1.0f)
         GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
 
+        val manualSwaps = cameraManualRotation == 90 || cameraManualRotation == 270
+        val effCamW = if (manualSwaps) cameraSourceHeight else cameraSourceWidth
+        val effCamH = if (manualSwaps) cameraSourceWidth else cameraSourceHeight
+
         when (currentMode) {
             CaptureMode.SCREEN -> {
-                if (hasScreenFrame && !isForPreview) {
+                if (!isForPreview && hasScreenFrame) {
                     buildCompositionMatrix(workPosMatrix, screenSourceWidth, screenSourceHeight, viewportWidth, viewportHeight)
                     drawTexturedQuad(screenTexId, workPosMatrix, screenStMatrix)
+                } else if (isForPreview) {
+                    drawSafeScreenCanvas(viewportWidth, viewportHeight)
                 }
             }
             CaptureMode.CAMERA -> {
                 if (hasCameraFrame) {
-                    buildCompositionMatrix(workPosMatrix, cameraSourceWidth, cameraSourceHeight, viewportWidth, viewportHeight)
-                    buildCameraTexMatrix(workTexMatrix, viewportWidth, viewportHeight)
+                    buildCompositionMatrix(workPosMatrix, effCamW, effCamH, viewportWidth, viewportHeight)
+                    buildCameraTexMatrix(
+                        outMatrix = workTexMatrix,
+                        targetWidth = viewportWidth,
+                        targetHeight = viewportHeight,
+                        isForPreview = isForPreview,
+                        applyFramingCrop = false
+                    )
                     drawTexturedQuad(cameraTexId, workPosMatrix, workTexMatrix)
                 }
             }
             CaptureMode.SCREEN_AND_CAMERA -> {
-                // Avoid VirtualDisplay -> TextureView infinite feedback loop in preview while app is visible
-                if (isForPreview) {
+                if (isForPreview && isSelfViewPipWindow) {
+                    // Floating mini self-view PiP window explicitly displays camera full-frame
                     if (hasCameraFrame) {
-                        buildCompositionMatrix(workPosMatrix, cameraSourceWidth, cameraSourceHeight, viewportWidth, viewportHeight)
-                        buildCameraTexMatrix(workTexMatrix, viewportWidth, viewportHeight)
+                        buildCompositionMatrix(workPosMatrix, effCamW, effCamH, viewportWidth, viewportHeight)
+                        buildCameraTexMatrix(
+                            outMatrix = workTexMatrix,
+                            targetWidth = viewportWidth,
+                            targetHeight = viewportHeight,
+                            isForPreview = true,
+                            applyFramingCrop = false
+                        )
                         drawTexturedQuad(cameraTexId, workPosMatrix, workTexMatrix)
+                    }
+                } else if (isForPreview) {
+                    // Safe non-recursive Screen + PiP Camera preview matching exact export geometry
+                    drawSafeScreenCanvas(viewportWidth, viewportHeight)
+                    if (hasCameraFrame) {
+                        val pipW = ((pipSizePercent / 100f) * viewportWidth).toInt().coerceAtLeast(16)
+                        val pipH = ((pipSizePercent / 100f) * viewportHeight).toInt().coerceAtLeast(16)
+                        buildCameraTexMatrix(
+                            outMatrix = workTexMatrix,
+                            targetWidth = pipW,
+                            targetHeight = pipH,
+                            isForPreview = true,
+                            applyFramingCrop = true
+                        )
+                        drawPipQuad(cameraTexId, workTexMatrix, viewportWidth, viewportHeight)
                     }
                 } else {
                     if (hasScreenFrame) {
@@ -679,7 +773,13 @@ class StretchGlEngine {
                     if (hasCameraFrame) {
                         val pipW = ((pipSizePercent / 100f) * viewportWidth).toInt().coerceAtLeast(16)
                         val pipH = ((pipSizePercent / 100f) * viewportHeight).toInt().coerceAtLeast(16)
-                        buildCameraTexMatrix(workTexMatrix, pipW, pipH)
+                        buildCameraTexMatrix(
+                            outMatrix = workTexMatrix,
+                            targetWidth = pipW,
+                            targetHeight = pipH,
+                            isForPreview = false,
+                            applyFramingCrop = true
+                        )
                         drawPipQuad(cameraTexId, workTexMatrix, viewportWidth, viewportHeight)
                     }
                 }
@@ -687,8 +787,20 @@ class StretchGlEngine {
         }
     }
 
-    private fun drawFullQuad(texId: Int, texMatrix: FloatArray) {
-        drawTexturedQuad(texId, identityMatrix, texMatrix)
+    /**
+     * Renders a non-recursive safe studio screen representation in GL preview using the exact
+     * same CompositionMath transform as the encoded screen surface, so black bars, crop, or stretch
+     * match the exported MP4 1:1 without capturing the app's own TextureView in a feedback loop.
+     */
+    private fun drawSafeScreenCanvas(viewportWidth: Int, viewportHeight: Int) {
+        buildCompositionMatrix(workPosMatrix, screenSourceWidth, screenSourceHeight, viewportWidth, viewportHeight)
+        // Outer subtle cyan rim (slightly larger inside screen bounds)
+        Matrix.scaleM(workBorderMatrix, 0, workPosMatrix, 0, 1.0f, 1.0f, 1f)
+        drawSolidQuad(workBorderMatrix, 0.00f, 0.45f, 0.58f, 1.0f)
+
+        // Inner dark studio screen canvas
+        Matrix.scaleM(workBorderMatrix, 0, workPosMatrix, 0, 0.988f, 0.982f, 1f)
+        drawSolidQuad(workBorderMatrix, 0.08f, 0.11f, 0.16f, 1.0f)
     }
 
     private fun drawPipQuad(texId: Int, texMatrix: FloatArray, vpWidth: Int, vpHeight: Int) {
@@ -732,6 +844,17 @@ class StretchGlEngine {
         drawTexturedQuad(texId, workPosMatrix, texMatrix)
     }
 
+    private fun drawSolidQuad(posMatrix: FloatArray, r: Float, g: Float, b: Float, a: Float) {
+        GLES20.glUseProgram(solidProgram)
+        GLES20.glUniformMatrix4fv(sPosMatrixLoc, 1, false, posMatrix, 0)
+        GLES20.glUniform4f(sColorLoc, r, g, b, a)
+        quadVertices.position(0)
+        GLES20.glVertexAttribPointer(sPositionLoc, 2, GLES20.GL_FLOAT, false, 16, quadVertices)
+        GLES20.glEnableVertexAttribArray(sPositionLoc)
+        GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
+        GLES20.glDisableVertexAttribArray(sPositionLoc)
+    }
+
     private fun drawTexturedQuad(texId: Int, posMatrix: FloatArray, texMatrix: FloatArray) {
         GLES20.glUseProgram(oesProgram)
 
@@ -757,43 +880,32 @@ class StretchGlEngine {
         GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, 0)
     }
 
-    private fun buildCameraTexMatrix(outMatrix: FloatArray, targetWidth: Int, targetHeight: Int) {
-        val effectiveMirror = when (cameraMirrorMode) {
-            CameraMirrorMode.AUTO -> cameraMirroring
-            CameraMirrorMode.MIRRORED -> true
-            CameraMirrorMode.NORMAL -> false
+    private fun buildCameraTexMatrix(
+        outMatrix: FloatArray,
+        targetWidth: Int,
+        targetHeight: Int,
+        isForPreview: Boolean,
+        applyFramingCrop: Boolean
+    ) {
+        val wantMirror = when (activeCameraLens) {
+            CameraLens.FRONT -> if (isForPreview) frontPreviewMirrored else frontRecordingMirrored
+            CameraLens.BACK -> if (isForPreview) backPreviewMirrored else backRecordingMirrored
         }
-
-        Matrix.setIdentityM(workCropMatrix, 0)
-        if (cameraFramingMode == CameraFramingMode.PRESERVE_ASPECT &&
-            cameraSourceWidth > 0 && cameraSourceHeight > 0 &&
-            targetWidth > 0 && targetHeight > 0
-        ) {
-            val camAspect = cameraSourceWidth.toFloat() / cameraSourceHeight.toFloat()
-            val vpAspect = targetWidth.toFloat() / targetHeight.toFloat()
-            if (vpAspect > camAspect * 1.01f) {
-                val scaleV = (camAspect / vpAspect).coerceIn(0.1f, 1f)
-                Matrix.translateM(workCropMatrix, 0, 0f, 0.5f * (1f - scaleV), 0f)
-                Matrix.scaleM(workCropMatrix, 0, 1f, scaleV, 1f)
-            } else if (camAspect > vpAspect * 1.01f) {
-                val scaleU = (vpAspect / camAspect).coerceIn(0.1f, 1f)
-                Matrix.translateM(workCropMatrix, 0, 0.5f * (1f - scaleU), 0f, 0f)
-                Matrix.scaleM(workCropMatrix, 0, scaleU, 1f, 1f)
-            }
-        }
-
-        Matrix.setIdentityM(workUserMatrix, 0)
-        Matrix.translateM(workUserMatrix, 0, 0.5f, 0.5f, 0f)
-        if (cameraRotationDegrees != 0) {
-            Matrix.rotateM(workUserMatrix, 0, cameraRotationDegrees.toFloat(), 0f, 0f, 1f)
-        }
-        if (effectiveMirror) {
-            Matrix.scaleM(workUserMatrix, 0, -1f, 1f, 1f)
-        }
-        Matrix.translateM(workUserMatrix, 0, -0.5f, -0.5f, 0f)
-
-        Matrix.multiplyMM(workCombinedMatrix, 0, workUserMatrix, 0, workCropMatrix, 0)
-        Matrix.multiplyMM(outMatrix, 0, cameraStMatrix, 0, workCombinedMatrix, 0)
+        CompositionMath.computeCameraTexMatrix(
+            outMatrix = outMatrix,
+            stMatrix = cameraStMatrix,
+            rotationDegrees = cameraRotationDegrees,
+            targetRotationDegrees = cameraTargetRotationDegrees,
+            hasCameraTransform = cameraHasTransform,
+            manualRotationDegrees = cameraManualRotation,
+            wantMirror = wantMirror,
+            applyFramingCrop = applyFramingCrop,
+            framingMode = cameraFramingMode,
+            camOrientedWidth = cameraSourceWidth,
+            camOrientedHeight = cameraSourceHeight,
+            targetWidth = targetWidth,
+            targetHeight = targetHeight
+        )
     }
 
     private fun makeDummyCurrent() {

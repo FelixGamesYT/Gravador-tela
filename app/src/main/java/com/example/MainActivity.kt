@@ -109,7 +109,7 @@ class MainActivity : ComponentActivity() {
     private val isInPipState = mutableStateOf(false)
     private val openSelfViewTrigger = mutableStateOf(0)
     private var shouldAutoPipOnLeave: Boolean = false
-    private var currentOrientationForPip: VideoOrientation = VideoOrientation.HORIZONTAL
+    private var currentPipAspect: Rational = Rational(16, 9)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -128,12 +128,12 @@ class MainActivity : ComponentActivity() {
                 StretchCastApp(
                     isInPipMode = isInPipState.value,
                     openSelfViewTrigger = openSelfViewTrigger.value,
-                    onAutoPipStateChanged = { shouldAuto, orientation ->
+                    onAutoPipStateChanged = { shouldAuto, ratio ->
                         shouldAutoPipOnLeave = shouldAuto
-                        currentOrientationForPip = orientation
+                        currentPipAspect = ratio
                     },
-                    onRequestPipMode = { orientation ->
-                        enterPipWithOrientation(orientation)
+                    onRequestPipMode = { ratio ->
+                        enterPipWithAspect(ratio)
                     }
                 )
             }
@@ -143,21 +143,19 @@ class MainActivity : ComponentActivity() {
     override fun onUserLeaveHint() {
         super.onUserLeaveHint()
         if (shouldAutoPipOnLeave && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !isInPipState.value) {
-            enterPipWithOrientation(currentOrientationForPip)
+            enterPipWithAspect(currentPipAspect)
         }
     }
 
-    private fun enterPipWithOrientation(orientation: VideoOrientation) {
+    private fun enterPipWithAspect(rawRatio: Rational) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            val ratio = if (orientation == VideoOrientation.HORIZONTAL) {
-                Rational(16, 9)
-            } else {
-                Rational(9, 16)
-            }
+            // Android requires PictureInPicture aspect ratio within [1/2.39, 2.39]
+            val f = rawRatio.toFloat().coerceIn(0.45f, 2.25f)
+            val safeRatio = Rational((f * 100f).toInt(), 100)
             runCatching {
                 enterPictureInPictureMode(
                     PictureInPictureParams.Builder()
-                        .setAspectRatio(ratio)
+                        .setAspectRatio(safeRatio)
                         .build()
                 )
             }.onFailure {
@@ -179,8 +177,8 @@ class MainActivity : ComponentActivity() {
 fun StretchCastApp(
     isInPipMode: Boolean,
     openSelfViewTrigger: Int,
-    onAutoPipStateChanged: (Boolean, VideoOrientation) -> Unit,
-    onRequestPipMode: (VideoOrientation) -> Unit,
+    onAutoPipStateChanged: (Boolean, Rational) -> Unit,
+    onRequestPipMode: (Rational) -> Unit,
     viewModel: StudioViewModel = viewModel()
 ) {
     val context = LocalContext.current
@@ -215,18 +213,27 @@ fun StretchCastApp(
         }
     }
 
+    val (pipW, pipH) = remember(config, recorderState.sourceWidth, recorderState.sourceHeight, recorderState.cameraSourceWidth, recorderState.cameraSourceHeight) {
+        val srcW = if (config.captureMode == CaptureMode.CAMERA) recorderState.cameraSourceWidth else recorderState.sourceWidth
+        val srcH = if (config.captureMode == CaptureMode.CAMERA) recorderState.cameraSourceHeight else recorderState.sourceHeight
+        config.outputWidth(srcW, srcH) to config.outputHeight(srcW, srcH)
+    }
+    val currentPipRational = remember(pipW, pipH) {
+        Rational(pipW.coerceAtLeast(16), pipH.coerceAtLeast(16))
+    }
+
     LaunchedEffect(
         recorderState.status,
         config.captureMode,
         config.autoPipWhenRecording,
-        config.orientation,
+        currentPipRational,
         hasCameraPermission
     ) {
         val shouldAuto = recorderState.status == RecordingStatus.RECORDING &&
             config.captureMode.usesCamera &&
             config.autoPipWhenRecording &&
             hasCameraPermission
-        onAutoPipStateChanged(shouldAuto, config.orientation)
+        onAutoPipStateChanged(shouldAuto, currentPipRational)
     }
 
     if (showBatteryOptDialog) {
@@ -427,14 +434,21 @@ fun StretchCastApp(
                             recordingsCount = recordings.size,
                             onSelectMode = { viewModel.setCaptureMode(it) },
                             onSelectOrientation = { viewModel.setOrientation(it) },
+                            onSelectCompositionMode = { viewModel.setCompositionMode(it) },
+                            onSelectAspectPreset = { viewModel.setAspectPreset(it) },
+                            onUpdateCropOffsets = { x, y -> viewModel.setCropOffsets(x, y) },
+                            onUpdateCropZoom = { viewModel.setCropZoom(it) },
+                            onResetCrop = { viewModel.resetCrop() },
                             onToggleCameraLens = { viewModel.toggleCameraLens() },
                             onCycleAudioSource = { viewModel.cycleAudioSource() },
                             onSelectFramingMode = { viewModel.setFramingMode(it) },
-                            onCycleMirrorMode = { viewModel.cycleMirrorMode() },
+                            onTogglePreviewMirror = { viewModel.toggleActiveLensPreviewMirror() },
+                            onToggleRecordingMirror = { viewModel.toggleActiveLensRecordingMirror() },
+                            onRotateCamera90 = { viewModel.rotateCamera90Degrees() },
                             onCameraZoomChange = { viewModel.setCameraZoom(it) },
                             onToggleTorch = { viewModel.toggleTorch() },
                             onSelectPipCorner = { viewModel.setPipCorner(it) },
-                            onEnterCameraPipWindow = { onRequestPipMode(config.orientation) },
+                            onEnterCameraPipWindow = { onRequestPipMode(currentPipRational) },
                             onStartRecording = { initiateRecordingFlow() },
                             onPauseOrResume = { viewModel.pauseOrResumeRecording() },
                             onStopRecording = { viewModel.stopRecording() },
@@ -471,13 +485,25 @@ fun StretchCastApp(
                             status = recorderState.status,
                             capabilities = hardwareCapabilities,
                             onSelectOrientation = { viewModel.setOrientation(it) },
+                            onSelectCompositionMode = { viewModel.setCompositionMode(it) },
+                            onSelectAspectPreset = { viewModel.setAspectPreset(it) },
+                            onUpdateCustomDimensions = { w, h -> viewModel.setCustomDimensions(w, h) },
+                            onUpdateCropOffsets = { x, y -> viewModel.setCropOffsets(x, y) },
+                            onUpdateCropZoom = { viewModel.setCropZoom(it) },
+                            onResetCrop = { viewModel.resetCrop() },
                             onSelectFramingMode = { viewModel.setFramingMode(it) },
-                            onSelectMirrorMode = { viewModel.setMirrorMode(it) },
+                            onToggleFrontPreviewMirror = { viewModel.setFrontPreviewMirrored(it) },
+                            onToggleFrontRecordingMirror = { viewModel.setFrontRecordingMirrored(it) },
+                            onToggleBackPreviewMirror = { viewModel.setBackPreviewMirrored(it) },
+                            onToggleBackRecordingMirror = { viewModel.setBackRecordingMirrored(it) },
+                            onSelectCameraManualRotation = { viewModel.setCameraManualRotation(it) },
                             onToggleAutoPip = { viewModel.setAutoPipWhenRecording(it) },
                             onSelectResolution = { viewModel.setResolution(it) },
                             onSelectFps = { viewModel.setFps(it) },
                             onSelectBitrate = { viewModel.setBitrate(it) },
                             onSelectAudioSource = { viewModel.setAudioSource(it) },
+                            onMicGainChange = { viewModel.setMicGain(it) },
+                            onInternalAudioGainChange = { viewModel.setInternalAudioGain(it) },
                             onSelectPipCorner = { viewModel.setPipCorner(it) },
                             onSelectPipSizePercent = { viewModel.setPipSizePercent(it) }
                         )

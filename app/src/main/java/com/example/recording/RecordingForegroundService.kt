@@ -25,6 +25,7 @@ import com.example.model.RecordingStatus
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 
 class RecordingForegroundService : Service() {
@@ -44,6 +45,16 @@ class RecordingForegroundService : Service() {
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
+
+    override fun onDestroy() {
+        val status = coordinator.state.value.status
+        if (status == RecordingStatus.RECORDING || status == RecordingStatus.PAUSED) {
+            coordinator.stopRecordingInternal {}
+        }
+        mainHandler.removeCallbacksAndMessages(null)
+        serviceScope.cancel()
+        super.onDestroy()
+    }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
@@ -152,7 +163,16 @@ class RecordingForegroundService : Service() {
     }
 
     private fun buildNotification(status: RecordingStatus): Notification {
-        val config = coordinator.state.value.activeConfig
+        val st = coordinator.state.value
+        val config = st.activeConfig
+        val (srcW, srcH) = if (config.captureMode.usesCamera && !config.captureMode.usesScreen) {
+            st.cameraSourceWidth to st.cameraSourceHeight
+        } else {
+            st.sourceWidth to st.sourceHeight
+        }
+        val ratioLabel = config.effectiveRatioLabel(srcW, srcH)
+        val outTag = config.outputTag(srcW, srcH)
+
         val openAppIntent = PendingIntent.getActivity(
             this,
             100,
@@ -184,9 +204,9 @@ class RecordingForegroundService : Service() {
         ).build()
 
         val title = if (status == RecordingStatus.PAUSED) {
-            "StretchCast em pausa • ${config.orientation.label} ${config.orientation.ratioText}"
+            "StretchCast em pausa • $ratioLabel"
         } else {
-            "StretchCast gravando • ${config.orientation.label} ${config.orientation.ratioText}"
+            "StretchCast gravando • $ratioLabel"
         }
 
         val cameraLabel = if (config.captureMode.usesCamera) {
@@ -194,7 +214,7 @@ class RecordingForegroundService : Service() {
         } else {
             ""
         }
-        val contentText = "${config.captureMode.label}$cameraLabel • ${config.outputTag()} • ${config.fps} FPS"
+        val contentText = "${config.captureMode.label}$cameraLabel • $outTag • ${config.fps} FPS"
 
         val builder = NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_stat_recording)

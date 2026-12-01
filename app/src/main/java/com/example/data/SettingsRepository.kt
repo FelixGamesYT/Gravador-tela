@@ -5,6 +5,7 @@ import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
+import androidx.datastore.preferences.core.floatPreferencesKey
 import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
@@ -40,8 +41,17 @@ class SettingsRepository(private val context: Context) {
         val CROP_ZOOM = floatPreferencesKey("crop_zoom")
         val FRAMING_MODE = stringPreferencesKey("camera_framing_mode")
         val MIRROR_MODE = stringPreferencesKey("camera_mirror_mode")
+        val CAMERA_MANUAL_ROTATION = intPreferencesKey("camera_manual_rotation")
+        val PREVIEW_MIRROR_MODE = stringPreferencesKey("preview_mirror_mode")
+        val RECORDING_MIRROR_MODE = stringPreferencesKey("recording_mirror_mode")
+        val FRONT_PREVIEW_MIRRORED = booleanPreferencesKey("front_preview_mirrored")
+        val FRONT_RECORDING_MIRRORED = booleanPreferencesKey("front_recording_mirrored")
+        val BACK_PREVIEW_MIRRORED = booleanPreferencesKey("back_preview_mirrored")
+        val BACK_RECORDING_MIRRORED = booleanPreferencesKey("back_recording_mirrored")
         val AUTO_PIP = booleanPreferencesKey("auto_pip_when_recording")
         val AUDIO_SOURCE = stringPreferencesKey("audio_source")
+        val MIC_GAIN = floatPreferencesKey("mic_gain")
+        val INTERNAL_AUDIO_GAIN = floatPreferencesKey("internal_audio_gain")
         val RESOLUTION = stringPreferencesKey("resolution")
         val FPS = intPreferencesKey("fps")
         val BITRATE = stringPreferencesKey("bitrate")
@@ -50,21 +60,51 @@ class SettingsRepository(private val context: Context) {
     }
 
     val configFlow: Flow<RecordingConfig> = context.studioDataStore.data.map { prefs ->
+        val legacyMirror = prefs[Keys.MIRROR_MODE]?.let { enumOrDefault(it, CameraMirrorMode.AUTO) } ?: CameraMirrorMode.AUTO
+        val legacyPreview = prefs[Keys.PREVIEW_MIRROR_MODE]?.let { enumOrDefault(it, legacyMirror) }
+        val legacyRec = prefs[Keys.RECORDING_MIRROR_MODE]?.let { enumOrDefault(it, CameraMirrorMode.NORMAL) }
+
+        val frontPrev = prefs[Keys.FRONT_PREVIEW_MIRRORED] ?: when (legacyPreview ?: legacyMirror) {
+            CameraMirrorMode.NORMAL -> false
+            else -> true
+        }
+        val frontRec = prefs[Keys.FRONT_RECORDING_MIRRORED] ?: when (legacyRec) {
+            CameraMirrorMode.MIRRORED -> true
+            else -> false
+        }
+        val backPrev = prefs[Keys.BACK_PREVIEW_MIRRORED] ?: when (legacyPreview ?: legacyMirror) {
+            CameraMirrorMode.MIRRORED -> true
+            else -> false
+        }
+        val backRec = prefs[Keys.BACK_RECORDING_MIRRORED] ?: when (legacyRec) {
+            CameraMirrorMode.MIRRORED -> true
+            else -> false
+        }
+
         RecordingConfig(
             captureMode = prefs[Keys.CAPTURE_MODE]?.let { enumOrDefault(it, CaptureMode.SCREEN) } ?: CaptureMode.SCREEN,
             cameraLens = prefs[Keys.CAMERA_LENS]?.let { enumOrDefault(it, CameraLens.FRONT) } ?: CameraLens.FRONT,
             orientation = prefs[Keys.ORIENTATION]?.let { enumOrDefault(it, VideoOrientation.HORIZONTAL) } ?: VideoOrientation.HORIZONTAL,
             compositionMode = prefs[Keys.COMPOSITION_MODE]?.let { enumOrDefault(it, CompositionMode.STRETCH) } ?: CompositionMode.STRETCH,
             aspectPreset = prefs[Keys.ASPECT_PRESET]?.let { enumOrDefault(it, AspectRatioPreset.R_16_9) } ?: AspectRatioPreset.R_16_9,
-            customWidth = prefs[Keys.CUSTOM_WIDTH] ?: 1920,
-            customHeight = prefs[Keys.CUSTOM_HEIGHT] ?: 1080,
-            cropOffsetX = prefs[Keys.CROP_OFFSET_X] ?: 0f,
-            cropOffsetY = prefs[Keys.CROP_OFFSET_Y] ?: 0f,
-            cropZoom = prefs[Keys.CROP_ZOOM] ?: 1f,
+            customWidth = (prefs[Keys.CUSTOM_WIDTH] ?: 1920).coerceAtLeast(320),
+            customHeight = (prefs[Keys.CUSTOM_HEIGHT] ?: 1080).coerceAtLeast(320),
+            cropOffsetX = (prefs[Keys.CROP_OFFSET_X] ?: 0f).coerceIn(-1f, 1f),
+            cropOffsetY = (prefs[Keys.CROP_OFFSET_Y] ?: 0f).coerceIn(-1f, 1f),
+            cropZoom = (prefs[Keys.CROP_ZOOM] ?: 1f).coerceIn(1f, 3f),
             framingMode = prefs[Keys.FRAMING_MODE]?.let { enumOrDefault(it, CameraFramingMode.STRETCH_FILL) } ?: CameraFramingMode.STRETCH_FILL,
-            mirrorMode = prefs[Keys.MIRROR_MODE]?.let { enumOrDefault(it, CameraMirrorMode.AUTO) } ?: CameraMirrorMode.AUTO,
+            mirrorMode = legacyMirror,
+            cameraManualRotation = ((prefs[Keys.CAMERA_MANUAL_ROTATION] ?: 0) % 360 + 360) % 360,
+            previewMirrorMode = legacyPreview ?: CameraMirrorMode.AUTO,
+            recordingMirrorMode = legacyRec ?: CameraMirrorMode.NORMAL,
+            frontPreviewMirrored = frontPrev,
+            frontRecordingMirrored = frontRec,
+            backPreviewMirrored = backPrev,
+            backRecordingMirrored = backRec,
             autoPipWhenRecording = prefs[Keys.AUTO_PIP] ?: true,
             audioSource = prefs[Keys.AUDIO_SOURCE]?.let { enumOrDefault(it, AudioSourceOption.MICROPHONE) } ?: AudioSourceOption.MICROPHONE,
+            micGain = (prefs[Keys.MIC_GAIN] ?: 1.0f).coerceIn(0f, 2f),
+            internalAudioGain = (prefs[Keys.INTERNAL_AUDIO_GAIN] ?: 1.0f).coerceIn(0f, 2f),
             resolution = prefs[Keys.RESOLUTION]?.let { enumOrDefault(it, VideoResolutionPreset.P1080) } ?: VideoResolutionPreset.P1080,
             fps = prefs[Keys.FPS] ?: 30,
             bitratePreset = prefs[Keys.BITRATE]?.let { enumOrDefault(it, BitratePreset.AUTO) } ?: BitratePreset.AUTO,
@@ -121,12 +161,48 @@ class SettingsRepository(private val context: Context) {
         context.studioDataStore.edit { it[Keys.MIRROR_MODE] = mirror.name }
     }
 
+    suspend fun updateCameraManualRotation(rotation: Int) {
+        context.studioDataStore.edit { it[Keys.CAMERA_MANUAL_ROTATION] = ((rotation % 360) + 360) % 360 }
+    }
+
+    suspend fun updatePreviewMirrorMode(mirror: CameraMirrorMode) {
+        context.studioDataStore.edit { it[Keys.PREVIEW_MIRROR_MODE] = mirror.name }
+    }
+
+    suspend fun updateRecordingMirrorMode(mirror: CameraMirrorMode) {
+        context.studioDataStore.edit { it[Keys.RECORDING_MIRROR_MODE] = mirror.name }
+    }
+
+    suspend fun updateFrontPreviewMirrored(mirrored: Boolean) {
+        context.studioDataStore.edit { it[Keys.FRONT_PREVIEW_MIRRORED] = mirrored }
+    }
+
+    suspend fun updateFrontRecordingMirrored(mirrored: Boolean) {
+        context.studioDataStore.edit { it[Keys.FRONT_RECORDING_MIRRORED] = mirrored }
+    }
+
+    suspend fun updateBackPreviewMirrored(mirrored: Boolean) {
+        context.studioDataStore.edit { it[Keys.BACK_PREVIEW_MIRRORED] = mirrored }
+    }
+
+    suspend fun updateBackRecordingMirrored(mirrored: Boolean) {
+        context.studioDataStore.edit { it[Keys.BACK_RECORDING_MIRRORED] = mirrored }
+    }
+
     suspend fun updateAutoPip(enabled: Boolean) {
         context.studioDataStore.edit { it[Keys.AUTO_PIP] = enabled }
     }
 
     suspend fun updateAudioSource(source: AudioSourceOption) {
         context.studioDataStore.edit { it[Keys.AUDIO_SOURCE] = source.name }
+    }
+
+    suspend fun updateMicGain(gain: Float) {
+        context.studioDataStore.edit { it[Keys.MIC_GAIN] = gain.coerceIn(0f, 2f) }
+    }
+
+    suspend fun updateInternalAudioGain(gain: Float) {
+        context.studioDataStore.edit { it[Keys.INTERNAL_AUDIO_GAIN] = gain.coerceIn(0f, 2f) }
     }
 
     suspend fun updateResolution(preset: VideoResolutionPreset) {

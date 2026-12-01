@@ -46,6 +46,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -64,6 +65,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import com.example.model.CompositionMath
 import com.example.model.RecordedVideoItem
 import com.example.ui.theme.BroadcastCrimson
 import com.example.ui.theme.StudioBorder
@@ -162,7 +164,7 @@ fun GalleryScreen(
                         )
                         Spacer(modifier = Modifier.height(4.dp))
                         Text(
-                            text = "Inicie uma gravação de tela ou câmera no Estúdio. Os vídeos são salvos localmente em 16:9 horizontal ou 9:16 vertical.",
+                            text = "Inicie uma gravação de tela ou câmera no Estúdio. Os vídeos são salvos localmente na proporção e resolução configuradas.",
                             style = MaterialTheme.typography.bodyMedium,
                             color = StudioTextSecondary,
                             textAlign = TextAlign.Center
@@ -336,7 +338,7 @@ private fun RecordingCard(
                     }
 
                     if (item.width > 0 && item.height > 0) {
-                        val ratioTag = if (isVerticalVideo) "9:16" else "16:9"
+                        val ratioTag = CompositionMath.simplifyAspectLabel(item.width, item.height)
                         Text(
                             text = "${item.width}×${item.height} • $ratioTag",
                             style = MaterialTheme.typography.labelSmall,
@@ -491,9 +493,17 @@ private fun VideoPlayerDialog(
                             .background(Color.Black),
                         contentAlignment = Alignment.Center
                     ) {
+                        val videoViewRef = remember { arrayOfNulls<VideoView>(1) }
+                        DisposableEffect(item.uri) {
+                            onDispose {
+                                runCatching { videoViewRef[0]?.stopPlayback() }
+                                videoViewRef[0] = null
+                            }
+                        }
                         AndroidView(
                             factory = { ctx ->
                                 VideoView(ctx).apply {
+                                    videoViewRef[0] = this
                                     val controller = MediaController(ctx)
                                     controller.setAnchorView(this)
                                     setMediaController(controller)

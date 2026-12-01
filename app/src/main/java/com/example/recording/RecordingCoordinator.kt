@@ -19,11 +19,14 @@ import com.example.data.VideoStorageRepository
 import com.example.logging.AppLogger
 import com.example.model.AudioSourceOption
 import com.example.model.CameraLens
+import com.example.model.CaptureMode
+import com.example.model.CompositionMath
 import com.example.model.HardwareCapabilities
 import com.example.model.RecorderState
 import com.example.model.RecordingConfig
 import com.example.model.RecordingStatus
 import com.example.model.ResolutionSupport
+import com.example.model.VideoOrientation
 import com.example.model.VideoResolutionPreset
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -92,8 +95,10 @@ class RecordingCoordinator private constructor(private val appContext: Context) 
     private val isStartingOrStopping = AtomicBoolean(false)
     private var isPreviewVisible = false
     private var activePreviewToken: SurfaceTexture? = null
+    @Volatile
     private var currentConfig = RecordingConfig()
 
+    private var sessionClock = RecordingSessionClock()
     private var mediaProjection: MediaProjection? = null
     private var virtualDisplay: VirtualDisplay? = null
     private var videoEncoder: VideoEncoderSession? = null
@@ -134,7 +139,7 @@ class RecordingCoordinator private constructor(private val appContext: Context) 
                 glEngine.configureScreenInputSize(width, height)
                 runCatching { virtualDisplay?.resize(width, height, getScreenDensityDpi()) }
                 _state.update { it.copy(sourceWidth = width, sourceHeight = height) }
-                AppLogger.i(tag, "Resolução capturada alterada: ${width}x${height} -> mantendo saída ${currentConfig.orientation.ratioText}")
+                AppLogger.i(tag, "Resolução capturada alterada: ${width}x${height} -> saída ${currentConfig.effectiveRatioLabel(width, height)}")
             }
         }
 
@@ -146,9 +151,15 @@ class RecordingCoordinator private constructor(private val appContext: Context) 
 
     fun applyConfig(config: RecordingConfig) {
         val caps = _hardwareCapabilities.value
+        val isVertical = config.orientation == VideoOrientation.VERTICAL
         val safeResolution = caps.bestAvailableFallback(config.resolution)
-        val supportedFpsList = caps.supportedFpsFor(safeResolution)
-        val safeFps = if (config.fps in supportedFpsList) config.fps else (supportedFpsList.lastOrNull() ?: 30)
+        val supportedFpsList = caps.supportedFpsFor(safeResolution, vertical = isVertical)
+            .ifEmpty { caps.supportedFpsFor(safeResolution, vertical = false) }
+        val safeFps = when {
+            config.fps in supportedFpsList -> config.fps
+            supportedFpsList.isNotEmpty() -> supportedFpsList.last()
+            else -> config.fps
+        }
 
         val resolvedConfig = config.copy(resolution = safeResolution, fps = safeFps)
         val previousMode = currentConfig.captureMode
@@ -158,7 +169,13 @@ class RecordingCoordinator private constructor(private val appContext: Context) 
         glEngine.setMode(resolvedConfig.captureMode)
         glEngine.setPipConfig(resolvedConfig.pipCorner, resolvedConfig.pipSizePercent)
         glEngine.setCameraFramingMode(resolvedConfig.framingMode)
-        glEngine.setCameraMirrorMode(resolvedConfig.mirrorMode)
+        glEngine.setCameraMirrorSettings(
+            frontPreview = resolvedConfig.frontPreviewMirrored,
+            frontRecording = resolvedConfig.frontRecordingMirrored,
+            backPreview = resolvedConfig.backPreviewMirrored,
+            backRecording = resolvedConfig.backRecordingMirrored,
+            manualRotation = resolvedConfig.cameraManualRotation
+        )
         glEngine.setCompositionConfig(
             resolvedConfig.compositionMode,
             resolvedConfig.aspectPreset,
@@ -168,6 +185,7 @@ class RecordingCoordinator private constructor(private val appContext: Context) 
             resolvedConfig.cropOffsetY,
             resolvedConfig.cropZoom
         )
+        audioMixer?.updateGains(resolvedConfig.micGain, resolvedConfig.internalAudioGain)
 
         val (screenW, screenH) = getCurrentScreenMetrics()
         _state.update {
@@ -188,8 +206,10 @@ class RecordingCoordinator private constructor(private val appContext: Context) 
             } else if (!resolvedConfig.captureMode.usesCamera) {
                 cameraController.stopCamera()
             }
-        } else if (resolvedConfig.captureMode.usesCamera && previousLens != resolvedConfig.cameraLens && hasCameraPermission()) {
-            cameraController.switchLens(resolvedConfig.cameraLens)
+        } else {
+            if (resolvedConfig.captureMode.usesCamera && previousLens != resolvedConfig.cameraLens && hasCameraPermission()) {
+                cameraController.switchLens(resolvedConfig.cameraLens)
+            }
             refreshServiceNotification()
         }
     }
@@ -207,6 +227,10 @@ class RecordingCoordinator private constructor(private val appContext: Context) 
         val next = !st.isTorchEnabled
         cameraController.setTorchEnabled(next)
         _state.update { it.copy(isTorchEnabled = next) }
+    }
+
+    fun setSelfViewPipWindow(isPipWindow: Boolean) {
+        glEngine.setSelfViewPipWindow(isPipWindow)
     }
 
     private fun refreshServiceNotification() {
@@ -333,12 +357,28 @@ class RecordingCoordinator private constructor(private val appContext: Context) 
         onFailed: () -> Unit
     ) {
         val config = currentConfig
+        val caps = _hardwareCapabilities.value
         val (screenW, screenH) = getCurrentScreenMetrics()
-        val outWidth = config.outputWidth()
-        val outHeight = config.outputHeight()
+        val camW = _state.value.cameraSourceWidth.takeIf { it > 0 } ?: screenW
+        val camH = _state.value.cameraSourceHeight.takeIf { it > 0 } ?: screenH
+        val (srcW, srcH) = when (config.captureMode) {
+            CaptureMode.CAMERA -> camW to camH
+            else -> screenW to screenH
+        }
+        val (outWidth, outHeight) = CompositionMath.computeOutputDimensions(
+            config = config,
+            sourceW = srcW,
+            sourceH = srcH,
+            maxSupportedWidth = caps.maxSupportedWidth,
+            maxSupportedHeight = caps.maxSupportedHeight,
+            widthAlign = caps.widthAlignment,
+            heightAlign = caps.heightAlignment
+        )
+        val ratioLabel = CompositionMath.simplifyAspectLabel(outWidth, outHeight)
+
         AppLogger.i(
             tag,
-            "Iniciando gravação: modo=${config.captureMode.name}, orient=${config.orientation.name}, res=${outWidth}x${outHeight}, fps=${config.fps}, audio=${config.audioSource.name}"
+            "Iniciando gravação: modo=${config.captureMode.name}, comp=${config.compositionMode.name}, ratio=$ratioLabel, res=${outWidth}x${outHeight}, fps=${config.fps}, audio=${config.audioSource.name}"
         )
 
         if (!glEngine.ensureSurfacesReady(3000L)) {
@@ -387,16 +427,45 @@ class RecordingCoordinator private constructor(private val appContext: Context) 
         outputTarget = target
 
         val effectiveAudio = resolveEffectiveAudioOption(config)
-        val hasAudio = effectiveAudio != AudioSourceOption.NONE
+        val wantAudio = effectiveAudio != AudioSourceOption.NONE
 
         try {
-            val muxer = MediaMuxerCoordinator(target, hasAudioTrack = hasAudio)
+            val clock = RecordingSessionClock()
+            sessionClock = clock
+
+            // Prepare audio hardware & AAC encoder BEFORE opening MediaMuxer so we never recreate muxer on the same FD
+            var preparedAudioMixer: AudioCaptureMixer? = null
+            var hasAudioTrack = false
+            if (wantAudio) {
+                val mixer = AudioCaptureMixer(
+                    audioOption = effectiveAudio,
+                    mediaProjection = mediaProjection,
+                    initialMuxerCoordinator = null,
+                    sessionClock = clock,
+                    initialMicGain = config.micGain,
+                    initialInternalGain = config.internalAudioGain,
+                    onAudioLevel = { level ->
+                        _state.update { it.copy(audioLevel = level) }
+                    },
+                    onWarning = { warn ->
+                        _state.update { it.copy(statusNote = warn) }
+                    }
+                )
+                if (mixer.prepare()) {
+                    preparedAudioMixer = mixer
+                    audioMixer = mixer
+                    hasAudioTrack = true
+                }
+            }
+
+            val muxer = MediaMuxerCoordinator(target, hasAudioTrack = hasAudioTrack)
             muxerCoordinator = muxer
+            preparedAudioMixer?.attachMuxer(muxer)
 
             val encoder = VideoEncoderSession(
                 width = outWidth,
                 height = outHeight,
-                fps = config.fps,
+                requestedFps = config.fps,
                 bitrateBps = config.effectiveBitrateBps(),
                 muxerCoordinator = muxer,
                 onEncoderError = { err ->
@@ -408,49 +477,33 @@ class RecordingCoordinator private constructor(private val appContext: Context) 
             encoder.start()
             videoEncoder = encoder
 
-            if (hasAudio) {
-                val mixer = AudioCaptureMixer(
-                    audioOption = effectiveAudio,
-                    mediaProjection = mediaProjection,
-                    muxerCoordinator = muxer,
-                    onAudioLevel = { level ->
-                        _state.update { it.copy(audioLevel = level) }
-                    },
-                    onWarning = { warn ->
-                        _state.update { it.copy(statusNote = warn) }
-                    }
-                )
-                val audioStarted = mixer.start()
-                if (audioStarted) {
-                    audioMixer = mixer
-                } else {
-                    muxer.stopAndRelease()
-                    val videoOnlyMuxer = MediaMuxerCoordinator(target, hasAudioTrack = false)
-                    muxerCoordinator = videoOnlyMuxer
-                    encoder.stopAndRelease()
-                    val retryEncoder = VideoEncoderSession(
-                        width = outWidth,
-                        height = outHeight,
-                        fps = config.fps,
-                        bitrateBps = config.effectiveBitrateBps(),
-                        muxerCoordinator = videoOnlyMuxer,
-                        onEncoderError = { err ->
-                            AppLogger.e(tag, "Erro assíncrono do encoder (sem áudio): $err")
-                            _state.update { it.copy(errorMessage = err) }
-                            stopRecordingFromServiceOrSystem()
-                        }
-                    )
-                    retryEncoder.start()
-                    videoEncoder = retryEncoder
-                }
-            }
-
-            val finalEncoderSurface = videoEncoder?.inputSurface
+            val finalEncoderSurface = encoder.inputSurface
                 ?: throw IllegalStateException("Superfície final do encoder nula")
+
+            // Start shared monotonic clock right as audio & video encoders begin feeding frames
+            clock.start()
+            preparedAudioMixer?.startLoops()
 
             glEngine.setMode(config.captureMode)
             glEngine.setPipConfig(config.pipCorner, config.pipSizePercent)
-            glEngine.startEncoderSurface(finalEncoderSurface, outWidth, outHeight, config.fps)
+            glEngine.setCameraFramingMode(config.framingMode)
+            glEngine.setCameraMirrorSettings(
+                frontPreview = config.frontPreviewMirrored,
+                frontRecording = config.frontRecordingMirrored,
+                backPreview = config.backPreviewMirrored,
+                backRecording = config.backRecordingMirrored,
+                manualRotation = config.cameraManualRotation
+            )
+            glEngine.setCompositionConfig(
+                config.compositionMode,
+                config.aspectPreset,
+                config.customWidth,
+                config.customHeight,
+                config.cropOffsetX,
+                config.cropOffsetY,
+                config.cropZoom
+            )
+            glEngine.startEncoderSurface(finalEncoderSurface, outWidth, outHeight, encoder.actualFps, clock)
 
             if (config.captureMode.usesScreen) {
                 glEngine.resetScreenFrameFlag()
@@ -486,7 +539,7 @@ class RecordingCoordinator private constructor(private val appContext: Context) 
                     errorMessage = null
                 )
             }
-            AppLogger.i(tag, "Gravação ativa em ${outWidth}x${outHeight} (${config.orientation.ratioText}).")
+            AppLogger.i(tag, "Gravação ativa em ${outWidth}x${outHeight} ($ratioLabel @ ${encoder.actualFps}fps).")
             onStarted()
         } catch (e: Throwable) {
             AppLogger.e(tag, "Falha ao iniciar sessão de gravação", e)
@@ -504,6 +557,7 @@ class RecordingCoordinator private constructor(private val appContext: Context) 
     internal fun pauseRecordingInternal() {
         if (_state.value.status != RecordingStatus.RECORDING) return
         accumulatedActiveMs += (System.currentTimeMillis() - activeSegmentStartMs).coerceAtLeast(0L)
+        sessionClock.setPaused(true)
         glEngine.setPaused(true)
         audioMixer?.setPaused(true)
         _state.update {
@@ -519,6 +573,7 @@ class RecordingCoordinator private constructor(private val appContext: Context) 
     internal fun resumeRecordingInternal() {
         if (_state.value.status != RecordingStatus.PAUSED) return
         activeSegmentStartMs = System.currentTimeMillis()
+        sessionClock.setPaused(false)
         glEngine.setPaused(false)
         audioMixer?.setPaused(false)
         _state.update { it.copy(status = RecordingStatus.RECORDING) }
@@ -572,13 +627,21 @@ class RecordingCoordinator private constructor(private val appContext: Context) 
                 if (wroteData) "Gravação salva com sucesso: ${target?.displayName}" else "Gravação vazia descartada."
             )
 
+            val stSnapshot = _state.value
+            val (srcW, srcH) = if (currentConfig.captureMode == CaptureMode.CAMERA) {
+                stSnapshot.cameraSourceWidth to stSnapshot.cameraSourceHeight
+            } else {
+                stSnapshot.sourceWidth to stSnapshot.sourceHeight
+            }
+            val savedRatio = currentConfig.effectiveRatioLabel(srcW, srcH)
+
             _state.update {
                 it.copy(
                     status = RecordingStatus.IDLE,
                     elapsedMs = 0L,
                     audioLevel = 0f,
                     lastSavedUri = if (wroteData) target?.uri else it.lastSavedUri,
-                    statusNote = if (wroteData) "Vídeo ${currentConfig.orientation.ratioText} salvo em Movies/StretchCast" else "Gravação vazia descartada"
+                    statusNote = if (wroteData) "Vídeo $savedRatio salvo em Movies/StretchCast" else "Gravação vazia descartada"
                 )
             }
             onStopped()

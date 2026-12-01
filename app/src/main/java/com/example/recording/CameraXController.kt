@@ -19,6 +19,7 @@ import androidx.lifecycle.LifecycleRegistry
 import com.example.logging.AppLogger
 import com.example.model.CameraLens
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicLong
 
 private class ServiceCameraLifecycleOwner : LifecycleOwner {
     private val registry = LifecycleRegistry(this)
@@ -53,12 +54,18 @@ class CameraXController(
     private val cameraExecutor = Executors.newSingleThreadExecutor()
     private val lifecycleOwner = ServiceCameraLifecycleOwner()
 
+    private val operationGeneration = AtomicLong(0L)
+    private val bindGeneration = AtomicLong(0L)
+
     private var cameraProvider: ProcessCameraProvider? = null
     private var previewUseCase: Preview? = null
     private var activeCamera: Camera? = null
-    private var activeLens: CameraLens = CameraLens.FRONT
+
+    @Volatile
+    private var requestedLens: CameraLens = CameraLens.FRONT
     private var boundLens: CameraLens? = null
     private var isBound = false
+    private var isDisplayListenerRegistered = false
 
     private val displayManager = context.getSystemService(Context.DISPLAY_SERVICE) as? DisplayManager
     private val displayListener = object : DisplayManager.DisplayListener {
@@ -72,23 +79,31 @@ class CameraXController(
     }
 
     fun startCamera(lens: CameraLens) {
-        activeLens = lens
+        requestedLens = lens
+        val opGen = operationGeneration.incrementAndGet()
         mainHandler.post {
+            if (opGen != operationGeneration.get()) return@post
             if (isBound && boundLens == lens && activeCamera != null) {
                 lifecycleOwner.moveToResumed()
                 return@post
             }
             lifecycleOwner.moveToResumed()
-            runCatching { displayManager?.registerDisplayListener(displayListener, mainHandler) }
+            if (!isDisplayListenerRegistered) {
+                runCatching {
+                    displayManager?.registerDisplayListener(displayListener, mainHandler)
+                    isDisplayListenerRegistered = true
+                }
+            }
             val providerFuture = ProcessCameraProvider.getInstance(context)
             providerFuture.addListener({
+                if (opGen != operationGeneration.get()) return@addListener
                 try {
                     val provider = providerFuture.get()
                     cameraProvider = provider
-                    if (isBound && boundLens == activeLens && activeCamera != null) {
+                    if (isBound && boundLens == requestedLens && activeCamera != null) {
                         return@addListener
                     }
-                    bindInternal(provider, activeLens)
+                    bindInternal(provider, requestedLens, opGen)
                 } catch (e: Exception) {
                     AppLogger.e(tag, "Falha ao obter ProcessCameraProvider", e)
                     onCameraError("Erro ao inicializar câmera: ${e.localizedMessage ?: "desconhecido"}")
@@ -98,12 +113,18 @@ class CameraXController(
     }
 
     fun switchLens(newLens: CameraLens) {
-        activeLens = newLens
+        requestedLens = newLens
+        val opGen = operationGeneration.incrementAndGet()
         mainHandler.post {
-            val provider = cameraProvider ?: return@post
-            if (isBound) {
-                bindInternal(provider, newLens)
+            if (opGen != operationGeneration.get()) return@post
+            val provider = cameraProvider
+            if (provider == null) {
+                startCamera(newLens)
+                return@post
             }
+            if (isBound && boundLens == newLens && activeCamera != null) return@post
+            lifecycleOwner.moveToResumed()
+            bindInternal(provider, newLens, opGen)
         }
     }
 
@@ -126,12 +147,17 @@ class CameraXController(
         }
     }
 
-    private fun bindInternal(provider: ProcessCameraProvider, lens: CameraLens) {
+    private fun bindInternal(provider: ProcessCameraProvider, lens: CameraLens, opGen: Long) {
+        val currentBindGen = bindGeneration.incrementAndGet()
         try {
             provider.unbindAll()
             activeCamera = null
             boundLens = null
-            glEngine.resetCameraFrameFlag()
+            previewUseCase = null
+            isBound = false
+            glEngine.resetCameraForLensSwitch(lens, currentBindGen)
+
+            if (opGen != operationGeneration.get()) return
 
             val selector = if (lens == CameraLens.FRONT) {
                 CameraSelector.DEFAULT_FRONT_CAMERA
@@ -150,14 +176,23 @@ class CameraXController(
                 .setAspectRatioStrategy(AspectRatioStrategy.RATIO_16_9_FALLBACK_AUTO_STRATEGY)
                 .build()
 
+            val targetRot = currentDisplayRotation()
             val preview = Preview.Builder()
                 .setResolutionSelector(resolutionSelector)
-                .setTargetRotation(currentDisplayRotation())
+                .setTargetRotation(targetRot)
                 .build()
 
             preview.setSurfaceProvider(cameraExecutor) { request ->
+                if (currentBindGen != bindGeneration.get()) {
+                    request.willNotProvideSurface()
+                    return@setSurfaceProvider
+                }
                 if (!glEngine.ensureSurfacesReady(2000L)) {
                     AppLogger.w(tag, "Superfície GL da câmera ainda não pronta; recusando SurfaceRequest.")
+                    request.willNotProvideSurface()
+                    return@setSurfaceProvider
+                }
+                if (currentBindGen != bindGeneration.get()) {
                     request.willNotProvideSurface()
                     return@setSurfaceProvider
                 }
@@ -172,10 +207,25 @@ class CameraXController(
 
                 cameraSt.setDefaultBufferSize(resolution.width, resolution.height)
                 request.setTransformationInfoListener(cameraExecutor) { info ->
+                    if (currentBindGen != bindGeneration.get()) return@setTransformationInfoListener
+                    val activeCrop = info.cropRect
+                    val rawW = if (!activeCrop.isEmpty) activeCrop.width() else resolution.width
+                    val rawH = if (!activeCrop.isEmpty) activeCrop.height() else resolution.height
                     val isRotated = info.rotationDegrees == 90 || info.rotationDegrees == 270
-                    val orientedW = if (isRotated) resolution.height else resolution.width
-                    val orientedH = if (isRotated) resolution.width else resolution.height
-                    glEngine.setCameraTransform(info.rotationDegrees, info.isMirroring, orientedW, orientedH)
+                    val orientedW = if (isRotated) rawH else rawW
+                    val orientedH = if (isRotated) rawW else rawH
+                    val targetDeg = surfaceRotationToDegrees(info.targetRotation)
+
+                    glEngine.setCameraTransform(
+                        generation = currentBindGen,
+                        lens = lens,
+                        rotationDegrees = info.rotationDegrees,
+                        targetRotationDegrees = targetDeg,
+                        hasCameraTransform = info.hasCameraTransform(),
+                        isMirroring = info.isMirroring,
+                        sourceWidth = orientedW,
+                        sourceHeight = orientedH
+                    )
                     onCameraResolutionChanged(orientedW, orientedH)
                 }
 
@@ -198,7 +248,7 @@ class CameraXController(
             val hasFlash = camera.cameraInfo.hasFlashUnit()
             onCameraFeaturesChanged(minZ, maxZ, hasFlash)
 
-            AppLogger.i(tag, "Câmera ${lens.label} vinculada com sucesso (zoom ${minZ}x..${maxZ}x, flash=$hasFlash).")
+            AppLogger.i(tag, "Câmera ${lens.label} vinculada com sucesso (gen=$currentBindGen, zoom ${minZ}x..${maxZ}x, flash=$hasFlash).")
         } catch (e: Exception) {
             isBound = false
             activeCamera = null
@@ -209,8 +259,13 @@ class CameraXController(
     }
 
     fun stopCamera() {
+        operationGeneration.incrementAndGet()
+        bindGeneration.incrementAndGet()
         mainHandler.post {
-            runCatching { displayManager?.unregisterDisplayListener(displayListener) }
+            if (isDisplayListenerRegistered) {
+                runCatching { displayManager?.unregisterDisplayListener(displayListener) }
+                isDisplayListenerRegistered = false
+            }
             runCatching { cameraProvider?.unbindAll() }
             previewUseCase = null
             activeCamera = null
@@ -222,8 +277,19 @@ class CameraXController(
     }
 
     fun release() {
-        stopCamera()
+        operationGeneration.incrementAndGet()
+        bindGeneration.incrementAndGet()
         mainHandler.post {
+            if (isDisplayListenerRegistered) {
+                runCatching { displayManager?.unregisterDisplayListener(displayListener) }
+                isDisplayListenerRegistered = false
+            }
+            runCatching { cameraProvider?.unbindAll() }
+            previewUseCase = null
+            activeCamera = null
+            boundLens = null
+            isBound = false
+            glEngine.resetCameraFrameFlag()
             lifecycleOwner.destroy()
         }
         cameraExecutor.shutdown()
@@ -231,5 +297,16 @@ class CameraXController(
 
     private fun currentDisplayRotation(): Int {
         return displayManager?.getDisplay(Display.DEFAULT_DISPLAY)?.rotation ?: Surface.ROTATION_0
+    }
+
+    companion object {
+        fun surfaceRotationToDegrees(rotation: Int): Int {
+            return when (rotation) {
+                Surface.ROTATION_90 -> 90
+                Surface.ROTATION_180 -> 180
+                Surface.ROTATION_270 -> 270
+                else -> 0
+            }
+        }
     }
 }

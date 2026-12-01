@@ -30,19 +30,26 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AspectRatio
+import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Cameraswitch
+import androidx.compose.material.icons.filled.CenterFocusStrong
+import androidx.compose.material.icons.filled.Crop
 import androidx.compose.material.icons.filled.CropLandscape
 import androidx.compose.material.icons.filled.CropPortrait
 import androidx.compose.material.icons.filled.FiberManualRecord
+import androidx.compose.material.icons.filled.FitScreen
 import androidx.compose.material.icons.filled.FlashOff
 import androidx.compose.material.icons.filled.FlashOn
 import androidx.compose.material.icons.filled.Flip
+import androidx.compose.material.icons.filled.Fullscreen
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.MicOff
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PhotoLibrary
 import androidx.compose.material.icons.filled.PictureInPictureAlt
 import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.RotateRight
 import androidx.compose.material.icons.filled.ScreenShare
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Stop
@@ -59,6 +66,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
@@ -78,10 +86,12 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.R
+import com.example.model.AspectRatioPreset
 import com.example.model.AudioSourceOption
 import com.example.model.CameraFramingMode
 import com.example.model.CameraLens
 import com.example.model.CaptureMode
+import com.example.model.CompositionMode
 import com.example.model.HardwareCapabilities
 import com.example.model.PipCorner
 import com.example.model.RecorderState
@@ -118,10 +128,17 @@ fun StudioHomeScreen(
     recordingsCount: Int,
     onSelectMode: (CaptureMode) -> Unit,
     onSelectOrientation: (VideoOrientation) -> Unit,
+    onSelectCompositionMode: (CompositionMode) -> Unit,
+    onSelectAspectPreset: (AspectRatioPreset) -> Unit,
+    onUpdateCropOffsets: (Float, Float) -> Unit,
+    onUpdateCropZoom: (Float) -> Unit,
+    onResetCrop: () -> Unit,
     onToggleCameraLens: () -> Unit,
     onCycleAudioSource: () -> Unit,
     onSelectFramingMode: (CameraFramingMode) -> Unit,
-    onCycleMirrorMode: () -> Unit,
+    onTogglePreviewMirror: () -> Unit,
+    onToggleRecordingMirror: () -> Unit,
+    onRotateCamera90: () -> Unit,
     onCameraZoomChange: (Float) -> Unit,
     onToggleTorch: () -> Unit,
     onSelectPipCorner: (PipCorner) -> Unit,
@@ -169,7 +186,9 @@ fun StudioHomeScreen(
                     config = config,
                     recorderState = recorderState,
                     hasCameraPermission = hasCameraPermission,
-                    onRequestCameraPermission = onRequestCameraPermission
+                    onRequestCameraPermission = onRequestCameraPermission,
+                    onUpdateCropOffsets = onUpdateCropOffsets,
+                    onResetCrop = onResetCrop
                 )
             }
 
@@ -212,10 +231,28 @@ fun StudioHomeScreen(
                 onSelectMode = onSelectMode
             )
 
+            CompositionModeSelector(
+                selectedMode = config.compositionMode,
+                enabled = isIdle,
+                onSelectMode = onSelectCompositionMode
+            )
+
+            if (config.compositionMode == CompositionMode.CROP || config.compositionMode == CompositionMode.AUTO) {
+                LiveCropControlsDeck(
+                    config = config,
+                    enabled = !isStopping,
+                    onUpdateCropOffsets = onUpdateCropOffsets,
+                    onUpdateCropZoom = onUpdateCropZoom,
+                    onResetCrop = onResetCrop
+                )
+            }
+
             OrientationSelector(
                 selectedOrientation = config.orientation,
+                selectedAspectPreset = config.aspectPreset,
                 enabled = isIdle,
-                onSelectOrientation = onSelectOrientation
+                onSelectOrientation = onSelectOrientation,
+                onSelectAspectPreset = onSelectAspectPreset
             )
 
             Row(
@@ -296,7 +333,9 @@ fun StudioHomeScreen(
                     recorderState = recorderState,
                     enabled = !isStopping,
                     onSelectFramingMode = onSelectFramingMode,
-                    onCycleMirrorMode = onCycleMirrorMode,
+                    onTogglePreviewMirror = onTogglePreviewMirror,
+                    onToggleRecordingMirror = onToggleRecordingMirror,
+                    onRotateCamera90 = onRotateCamera90,
                     onCameraZoomChange = onCameraZoomChange,
                     onToggleTorch = onToggleTorch,
                     onSelectPipCorner = onSelectPipCorner
@@ -329,12 +368,17 @@ fun StudioHomeScreen(
                 }
             }
 
+            val (srcW, srcH) = if (config.captureMode == CaptureMode.CAMERA) {
+                recorderState.cameraSourceWidth to recorderState.cameraSourceHeight
+            } else {
+                recorderState.sourceWidth to recorderState.sourceHeight
+            }
             TransportControlsBar(
                 isIdle = isIdle,
                 isRecording = isRecording,
                 isPaused = isPaused,
                 isStopping = isStopping,
-                orientationLabel = config.orientation.ratioText,
+                orientationLabel = config.effectiveRatioLabel(srcW, srcH),
                 onStartRecording = onStartRecording,
                 onPauseOrResume = onPauseOrResume,
                 onStopRecording = onStopRecording
@@ -555,14 +599,188 @@ private fun CaptureModeSelector(
 }
 
 @Composable
-private fun OrientationSelector(
-    selectedOrientation: VideoOrientation,
+private fun CompositionModeSelector(
+    selectedMode: CompositionMode,
     enabled: Boolean,
-    onSelectOrientation: (VideoOrientation) -> Unit
+    onSelectMode: (CompositionMode) -> Unit
 ) {
     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
         Text(
-            text = "ORIENTAÇÃO DO VÍDEO",
+            text = "MODO DE COMPOSIÇÃO",
+            style = MaterialTheme.typography.labelSmall,
+            color = StudioTextMuted
+        )
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(14.dp))
+                .background(StudioSurface)
+                .border(1.dp, StudioBorder, RoundedCornerShape(14.dp))
+                .padding(4.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                ModeTabButton(
+                    label = "Original",
+                    icon = Icons.Default.AspectRatio,
+                    selected = selectedMode == CompositionMode.ORIGINAL,
+                    enabled = enabled,
+                    testTag = "comp_original_button",
+                    onClick = { onSelectMode(CompositionMode.ORIGINAL) },
+                    modifier = Modifier.weight(1f)
+                )
+                ModeTabButton(
+                    label = "Esticar",
+                    icon = Icons.Default.Fullscreen,
+                    selected = selectedMode == CompositionMode.STRETCH,
+                    enabled = enabled,
+                    testTag = "comp_stretch_button",
+                    onClick = { onSelectMode(CompositionMode.STRETCH) },
+                    modifier = Modifier.weight(1f)
+                )
+                ModeTabButton(
+                    label = "Recortar",
+                    icon = Icons.Default.Crop,
+                    selected = selectedMode == CompositionMode.CROP,
+                    enabled = enabled,
+                    testTag = "comp_crop_button",
+                    onClick = { onSelectMode(CompositionMode.CROP) },
+                    modifier = Modifier.weight(1f)
+                )
+            }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                ModeTabButton(
+                    label = "Preservar",
+                    icon = Icons.Default.FitScreen,
+                    selected = selectedMode == CompositionMode.PRESERVE,
+                    enabled = enabled,
+                    testTag = "comp_preserve_button",
+                    onClick = { onSelectMode(CompositionMode.PRESERVE) },
+                    modifier = Modifier.weight(1f)
+                )
+                ModeTabButton(
+                    label = "Auto",
+                    icon = Icons.Default.AutoAwesome,
+                    selected = selectedMode == CompositionMode.AUTO,
+                    enabled = enabled,
+                    testTag = "comp_auto_button",
+                    onClick = { onSelectMode(CompositionMode.AUTO) },
+                    modifier = Modifier.weight(1f)
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun LiveCropControlsDeck(
+    config: RecordingConfig,
+    enabled: Boolean,
+    onUpdateCropOffsets: (Float, Float) -> Unit,
+    onUpdateCropZoom: (Float) -> Unit,
+    onResetCrop: () -> Unit
+) {
+    Surface(
+        shape = RoundedCornerShape(14.dp),
+        color = StudioSurface,
+        border = BorderStroke(1.dp, StudioBorder),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(12.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Text(
+                    text = "RECORTE (CROP / ARRASTE O PREVIEW)",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = TelemetryCyan,
+                    fontWeight = FontWeight.Bold
+                )
+                Button(
+                    onClick = onResetCrop,
+                    enabled = enabled,
+                    shape = RoundedCornerShape(8.dp),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = TelemetryCyanContainer,
+                        contentColor = TelemetryCyan
+                    ),
+                    modifier = Modifier.height(30.dp)
+                ) {
+                    Icon(Icons.Default.CenterFocusStrong, contentDescription = null, modifier = Modifier.size(14.dp))
+                    Spacer(modifier = Modifier.width(4.dp))
+                    Text("Centralizar", style = MaterialTheme.typography.labelSmall)
+                }
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Text("Pan X", style = MaterialTheme.typography.labelSmall, color = StudioTextMuted, modifier = Modifier.width(36.dp))
+                Slider(
+                    value = config.cropOffsetX,
+                    onValueChange = { onUpdateCropOffsets(it, config.cropOffsetY) },
+                    enabled = enabled,
+                    valueRange = -1f..1f,
+                    colors = SliderDefaults.colors(thumbColor = TelemetryCyan, activeTrackColor = TelemetryCyan),
+                    modifier = Modifier.weight(1f)
+                )
+                Text("Pan Y", style = MaterialTheme.typography.labelSmall, color = StudioTextMuted, modifier = Modifier.width(36.dp))
+                Slider(
+                    value = config.cropOffsetY,
+                    onValueChange = { onUpdateCropOffsets(config.cropOffsetX, it) },
+                    enabled = enabled,
+                    valueRange = -1f..1f,
+                    colors = SliderDefaults.colors(thumbColor = TelemetryCyan, activeTrackColor = TelemetryCyan),
+                    modifier = Modifier.weight(1f)
+                )
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Text("Zoom", style = MaterialTheme.typography.labelSmall, color = StudioTextMuted, modifier = Modifier.width(36.dp))
+                Slider(
+                    value = config.cropZoom,
+                    onValueChange = onUpdateCropZoom,
+                    enabled = enabled,
+                    valueRange = 1f..3f,
+                    colors = SliderDefaults.colors(thumbColor = TelemetryCyan, activeTrackColor = TelemetryCyan),
+                    modifier = Modifier.weight(1f)
+                )
+                Text(String.format(Locale.US, "%.1f×", config.cropZoom), style = MaterialTheme.typography.labelSmall, color = StudioTextPrimary)
+            }
+        }
+    }
+}
+
+@Composable
+private fun OrientationSelector(
+    selectedOrientation: VideoOrientation,
+    selectedAspectPreset: AspectRatioPreset,
+    enabled: Boolean,
+    onSelectOrientation: (VideoOrientation) -> Unit,
+    onSelectAspectPreset: (AspectRatioPreset) -> Unit
+) {
+    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        Text(
+            text = "PROPORÇÃO E ORIENTAÇÃO DO VÍDEO",
             style = MaterialTheme.typography.labelSmall,
             color = StudioTextMuted
         )
@@ -578,19 +796,34 @@ private fun OrientationSelector(
             ModeTabButton(
                 label = "Horizontal 16:9",
                 icon = Icons.Default.CropLandscape,
-                selected = selectedOrientation == VideoOrientation.HORIZONTAL,
+                selected = selectedOrientation == VideoOrientation.HORIZONTAL && selectedAspectPreset == AspectRatioPreset.R_16_9,
                 enabled = enabled,
                 testTag = "orientation_horizontal_button",
-                onClick = { onSelectOrientation(VideoOrientation.HORIZONTAL) },
+                onClick = {
+                    onSelectOrientation(VideoOrientation.HORIZONTAL)
+                    onSelectAspectPreset(AspectRatioPreset.R_16_9)
+                },
                 modifier = Modifier.weight(1f)
             )
             ModeTabButton(
                 label = "Vertical 9:16",
                 icon = Icons.Default.CropPortrait,
-                selected = selectedOrientation == VideoOrientation.VERTICAL,
+                selected = selectedOrientation == VideoOrientation.VERTICAL && selectedAspectPreset == AspectRatioPreset.R_9_16,
                 enabled = enabled,
                 testTag = "orientation_vertical_button",
-                onClick = { onSelectOrientation(VideoOrientation.VERTICAL) },
+                onClick = {
+                    onSelectOrientation(VideoOrientation.VERTICAL)
+                    onSelectAspectPreset(AspectRatioPreset.R_9_16)
+                },
+                modifier = Modifier.weight(1f)
+            )
+            ModeTabButton(
+                label = "Padrão (Orig.)",
+                icon = Icons.Default.AspectRatio,
+                selected = selectedAspectPreset == AspectRatioPreset.ORIGINAL,
+                enabled = enabled,
+                testTag = "aspect_original_button",
+                onClick = { onSelectAspectPreset(AspectRatioPreset.ORIGINAL) },
                 modifier = Modifier.weight(1f)
             )
         }
@@ -758,11 +991,16 @@ private fun LiveCameraControlsDeck(
     recorderState: RecorderState,
     enabled: Boolean,
     onSelectFramingMode: (CameraFramingMode) -> Unit,
-    onCycleMirrorMode: () -> Unit,
+    onTogglePreviewMirror: () -> Unit,
+    onToggleRecordingMirror: () -> Unit,
+    onRotateCamera90: () -> Unit,
     onCameraZoomChange: (Float) -> Unit,
     onToggleTorch: () -> Unit,
     onSelectPipCorner: (PipCorner) -> Unit
 ) {
+    val activePreviewMirrored = config.isMirroredFor(config.cameraLens, isForPreview = true)
+    val activeRecMirrored = config.isMirroredFor(config.cameraLens, isForPreview = false)
+
     Surface(
         shape = RoundedCornerShape(14.dp),
         color = StudioSurface,
@@ -776,7 +1014,7 @@ private fun LiveCameraControlsDeck(
             verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
             Text(
-                text = "AJUSTES DA CÂMERA (AO VIVO)",
+                text = "AJUSTES DA CÂMERA ${config.cameraLens.label.uppercase()} (AO VIVO)",
                 style = MaterialTheme.typography.labelSmall,
                 color = StudioTextMuted
             )
@@ -819,7 +1057,7 @@ private fun LiveCameraControlsDeck(
                 }
 
                 FilledTonalButton(
-                    onClick = onCycleMirrorMode,
+                    onClick = onRotateCamera90,
                     enabled = enabled,
                     shape = RoundedCornerShape(10.dp),
                     colors = ButtonDefaults.filledTonalButtonColors(
@@ -829,17 +1067,17 @@ private fun LiveCameraControlsDeck(
                     modifier = Modifier
                         .weight(1f)
                         .height(48.dp)
-                        .testTag("camera_mirror_button")
+                        .testTag("camera_rotate_button")
                 ) {
                     Icon(
-                        imageVector = Icons.Default.Flip,
-                        contentDescription = null,
+                        imageVector = Icons.Default.RotateRight,
+                        contentDescription = "Girar câmera 90 graus",
                         tint = TelemetryCyan,
                         modifier = Modifier.size(18.dp)
                     )
                     Spacer(modifier = Modifier.width(6.dp))
                     Text(
-                        text = "Espelhar: ${config.mirrorMode.shortLabel}",
+                        text = "Girar ${config.cameraManualRotation}°",
                         style = MaterialTheme.typography.labelLarge,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
@@ -864,6 +1102,65 @@ private fun LiveCameraControlsDeck(
                             tint = if (recorderState.isTorchEnabled) TelemetryCyan else StudioTextSecondary
                         )
                     }
+                }
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                FilledTonalButton(
+                    onClick = onTogglePreviewMirror,
+                    enabled = enabled,
+                    shape = RoundedCornerShape(10.dp),
+                    colors = ButtonDefaults.filledTonalButtonColors(
+                        containerColor = if (activePreviewMirrored) TelemetryCyanContainer else StudioSurfaceElevated,
+                        contentColor = if (activePreviewMirrored) TelemetryCyan else StudioTextPrimary
+                    ),
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(48.dp)
+                        .testTag("camera_preview_mirror_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Flip,
+                        contentDescription = null,
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text(
+                        text = if (activePreviewMirrored) "Preview: Espelh." else "Preview: Normal",
+                        style = MaterialTheme.typography.labelMedium,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+
+                FilledTonalButton(
+                    onClick = onToggleRecordingMirror,
+                    enabled = enabled,
+                    shape = RoundedCornerShape(10.dp),
+                    colors = ButtonDefaults.filledTonalButtonColors(
+                        containerColor = if (activeRecMirrored) TelemetryCyanContainer else StudioSurfaceElevated,
+                        contentColor = if (activeRecMirrored) TelemetryCyan else StudioTextPrimary
+                    ),
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(48.dp)
+                        .testTag("camera_recording_mirror_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Flip,
+                        contentDescription = null,
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text(
+                        text = if (activeRecMirrored) "Vídeo: Espelh." else "Vídeo: Normal",
+                        style = MaterialTheme.typography.labelMedium,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
                 }
             }
 
